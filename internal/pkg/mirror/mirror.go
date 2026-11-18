@@ -238,6 +238,11 @@ func retryOptionsFrom(opts *CopyOptions) *retry.Options {
 	return &ro
 }
 
+// RetryOptionsFrom is the retry policy used for registry copy and delete.
+func RetryOptionsFrom(opts *CopyOptions) *retry.Options {
+	return retryOptionsFrom(opts)
+}
+
 type retryDecision uint8
 
 const (
