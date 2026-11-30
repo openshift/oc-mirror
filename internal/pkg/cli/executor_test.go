@@ -3,11 +3,14 @@ package cli
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -24,7 +27,10 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/openshift/oc-mirror/v2/internal/pkg/api/v2alpha1"
+	"github.com/openshift/oc-mirror/v2/internal/pkg/batch"
 	"github.com/openshift/oc-mirror/v2/internal/pkg/config"
+	"github.com/openshift/oc-mirror/v2/internal/pkg/errcode"
+	"github.com/openshift/oc-mirror/v2/internal/pkg/imagebuilder"
 	clog "github.com/openshift/oc-mirror/v2/internal/pkg/log"
 	"github.com/openshift/oc-mirror/v2/internal/pkg/mirror"
 	"github.com/openshift/oc-mirror/v2/internal/pkg/skipped"
@@ -1423,7 +1429,7 @@ func (o *Collector) HelmImageCollector(ctx context.Context) (v2alpha1.CollectorS
 	return v2alpha1.CollectorSchema{}, nil
 }
 
-func (o MockArchiver) BuildArchive(ctx context.Context, schema v2alpha1.CollectorSchema, onBlobsGathered func()) error {
+func (o MockArchiver) BuildArchive(ctx context.Context, schema v2alpha1.CollectorSchema, onBlobsGathered func(), updateHistory bool) error {
 	// return filepath.Join(o.destination, "mirror_000001.tar"), nil
 	if onBlobsGathered != nil {
 		onBlobsGathered()
@@ -1544,4 +1550,328 @@ func TestMergePlatformFilters(t *testing.T) {
 			assert.Equal(t, tt.expected, tt.dst)
 		})
 	}
+}
+
+// OCPBUGS-148333: in mirror to disk, failures of operator, additional or helm images
+// must not prevent the archive of the copied images; release failures still do.
+func TestRunMirrorToDiskBatchErrors(t *testing.T) {
+	regCfg, err := setupRegForTest(t.TempDir())
+	require.NoError(t, err)
+	reg, err := registry.NewRegistry(context.Background(), regCfg)
+	require.NoError(t, err)
+
+	archiveErr := errors.New("forced archive error")
+	allTypes := typedCollector{
+		release:    []v2alpha1.CopyImageSchema{testImage("release", v2alpha1.TypeOCPRelease)},
+		operator:   []v2alpha1.CopyImageSchema{testCatalog(), testImage("operand", v2alpha1.TypeOperatorRelatedImage)},
+		additional: []v2alpha1.CopyImageSchema{testImage("additional", v2alpha1.TypeGeneric)},
+		helm:       []v2alpha1.CopyImageSchema{testImage("helm", v2alpha1.TypeHelmImage)},
+	}
+	// Release images are copied first: this one is copied before a release image fails.
+	releaseContent := testImage("release-content", v2alpha1.TypeOCPReleaseContent)
+	withReleaseContent := allTypes
+	withReleaseContent.release = []v2alpha1.CopyImageSchema{releaseContent, testImage("release", v2alpha1.TypeOCPRelease)}
+	rebuiltCatalog := "docker://localhost:55000/test/catalog:rebuilt"
+
+	tests := []struct {
+		name         string
+		collector    typedCollector
+		failing      []string
+		unexpected   bool // the batch worker fails with an error that is not a BatchError
+		archiveErr   error
+		blockMetaDir bool
+		wantArchived []string // destinations given to BuildArchive, nil when it must not run
+		wantExitCode int      // exit code derived by cmd/oc-mirror, 0 for no error
+		wantErr      []error  // errors that must be kept in the returned error
+		wantHistory  bool     // the archive updates the history
+	}{
+		{
+			name:         "no failure archives every image",
+			collector:    allTypes,
+			wantArchived: []string{testDest("release"), testDest("catalog"), testDest("operand"), testDest("additional"), testDest("helm"), rebuiltCatalog},
+			wantHistory:  true,
+		},
+		{
+			name:         "operator failure archives the copied images",
+			collector:    allTypes,
+			failing:      []string{"operand"},
+			wantArchived: []string{testDest("release"), testDest("catalog"), testDest("additional"), testDest("helm"), rebuiltCatalog},
+			wantExitCode: errcode.OperatorErr,
+		},
+		{
+			name:         "additional image failure archives the copied images",
+			collector:    allTypes,
+			failing:      []string{"additional"},
+			wantArchived: []string{testDest("release"), testDest("catalog"), testDest("operand"), testDest("helm"), rebuiltCatalog},
+			wantExitCode: errcode.AdditionalImgErr,
+		},
+		{
+			name:         "helm failure archives the copied images",
+			collector:    allTypes,
+			failing:      []string{"helm"},
+			wantArchived: []string{testDest("release"), testDest("catalog"), testDest("operand"), testDest("additional"), rebuiltCatalog},
+			wantExitCode: errcode.HelmErr,
+		},
+		{
+			name:         "operator, additional and helm failures archive the copied images",
+			collector:    allTypes,
+			failing:      []string{"operand", "additional", "helm"},
+			wantArchived: []string{testDest("release"), testDest("catalog"), rebuiltCatalog},
+			wantExitCode: errcode.OperatorErr | errcode.AdditionalImgErr | errcode.HelmErr,
+		},
+		{
+			name:         "release failure stops without archive",
+			collector:    typedCollector{release: withReleaseContent.release},
+			failing:      []string{"release"},
+			wantExitCode: errcode.ReleaseErr,
+		},
+		{
+			name:         "release failure with other image types stops without archive",
+			collector:    withReleaseContent,
+			failing:      []string{"release"},
+			wantExitCode: errcode.ReleaseErr | errcode.OperatorErr | errcode.AdditionalImgErr | errcode.HelmErr,
+		},
+		{
+			name:         "unexpected batch error stops without archive",
+			collector:    allTypes,
+			unexpected:   true,
+			wantExitCode: errcode.GenericErr,
+		},
+		{
+			name:         "no copied image stops without archive",
+			collector:    typedCollector{additional: allTypes.additional},
+			failing:      []string{"additional"},
+			wantExitCode: errcode.AdditionalImgErr,
+		},
+		{
+			name:         "archive failure without batch error is returned as is",
+			collector:    allTypes,
+			archiveErr:   archiveErr,
+			wantArchived: []string{testDest("release"), testDest("catalog"), testDest("operand"), testDest("additional"), testDest("helm"), rebuiltCatalog},
+			wantExitCode: errcode.GenericErr,
+			wantErr:      []error{archiveErr},
+			wantHistory:  true,
+		},
+		{
+			name:         "archive failure keeps the operator batch error",
+			collector:    allTypes,
+			failing:      []string{"operand"},
+			archiveErr:   archiveErr,
+			wantArchived: []string{testDest("release"), testDest("catalog"), testDest("additional"), testDest("helm"), rebuiltCatalog},
+			wantExitCode: errcode.GenericErr | errcode.OperatorErr,
+			wantErr:      []error{archiveErr},
+		},
+		{
+			name:         "metadata failure keeps the operator batch error",
+			collector:    allTypes,
+			failing:      []string{"operand"},
+			blockMetaDir: true,
+			wantExitCode: errcode.GenericErr | errcode.OperatorErr,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			workDir := t.TempDir()
+			logsDir := t.TempDir()
+			if tc.blockMetaDir {
+				// a file where the metadata directory should be makes recording the operand platforms fail
+				require.NoError(t, os.WriteFile(filepath.Join(workDir, config.InternalDir), nil, 0o600))
+			}
+
+			var worker batch.BatchInterface = &batch.ChannelConcurrentBatch{
+				Log:              clog.New("error"),
+				LogsDir:          logsDir,
+				Mirror:           failingMirror(tc.failing),
+				MaxGoroutines:    1,
+				SynchedTimeStamp: "20261130_000000",
+			}
+			if tc.unexpected {
+				worker = Batch{Fail: true}
+			}
+			archiver := &recordingArchiver{err: tc.archiveErr}
+			log := &recordingLogger{PluggableLoggerInterface: clog.New("error")}
+			ex := &ExecutorSchema{
+				Log: log,
+				Opts: &mirror.CopyOptions{
+					Global:           &mirror.GlobalOptions{WorkingDir: workDir},
+					Mode:             mirror.MirrorToDisk,
+					RemoveSignatures: true,
+					LocalStorageFQDN: "localhost:55000",
+				},
+				Operator:            tc.collector,
+				Release:             tc.collector,
+				AdditionalImages:    tc.collector,
+				HelmCollector:       tc.collector,
+				Batch:               worker,
+				CatalogBuilder:      &imagebuilder.GCRCatalogBuilder{},
+				MirrorArchiver:      archiver,
+				LocalStorageService: *reg,
+				LogsDir:             logsDir,
+			}
+			cmd := &cobra.Command{}
+			cmd.SetContext(context.Background())
+
+			err := ex.RunMirrorToDisk(cmd, nil)
+
+			assertExitCode(t, err, tc.wantExitCode)
+			for _, want := range tc.wantErr {
+				assert.ErrorIs(t, err, want)
+			}
+			if tc.wantExitCode&^errcode.GenericErr != 0 {
+				// the original batch error and its mirroring errors file are kept
+				var batchErr *batch.BatchError
+				assert.ErrorAs(t, err, &batchErr)
+				assertFileCount(t, filepath.Join(logsDir, "mirroring_errors_*.txt"), 1)
+			}
+			assertArchive(t, archiver, log, tc.wantArchived)
+			// only the archive of a fully successful mirroring updates the history
+			assert.Equal(t, tc.wantHistory, archiver.updateHistory, "history updated")
+			if !tc.blockMetaDir {
+				// the pinned configs and the metadata are written only for an archive
+				assertPostBatchFiles(t, workDir, tc.wantArchived != nil)
+			}
+		})
+	}
+}
+
+// assertExitCode checks the code cmd/oc-mirror derives from err: it uses a direct type
+// assertion, so the returned error itself must implement CodeExiter.
+func assertExitCode(t *testing.T, err error, want int) {
+	t.Helper()
+	switch want {
+	case 0:
+		assert.NoError(t, err)
+	case errcode.GenericErr:
+		require.Error(t, err)
+		assert.NotImplements(t, (*CodeExiter)(nil), err)
+	default:
+		require.Implements(t, (*CodeExiter)(nil), err)
+		var exiter CodeExiter
+		require.ErrorAs(t, err, &exiter)
+		assert.Equal(t, want, exiter.ExitCode())
+	}
+}
+
+// assertArchive checks that the archive is built, with the copied images only, when expected.
+func assertArchive(t *testing.T, archiver *recordingArchiver, log *recordingLogger, wantArchived []string) {
+	t.Helper()
+	assert.Equal(t, wantArchived != nil, archiver.called, "BuildArchive called")
+	assert.Equal(t, wantArchived != nil, log.contains("Preparing the tarball archive"), "archive preparation logged")
+	archived := make([]string, 0, len(archiver.schema.AllImages))
+	for _, img := range archiver.schema.AllImages {
+		archived = append(archived, img.Destination)
+	}
+	assert.ElementsMatch(t, wantArchived, archived)
+}
+
+func assertPostBatchFiles(t *testing.T, workDir string, written bool) {
+	t.Helper()
+	want := 0
+	if written {
+		want = 1
+	}
+	for _, pattern := range []string{"isc_pinned_*.yaml", "disc_pinned_*.yaml", config.VersionMetadataPath, config.SkippedImagesPath} {
+		assertFileCount(t, filepath.Join(workDir, pattern), want)
+	}
+}
+
+func assertFileCount(t *testing.T, pattern string, want int) {
+	t.Helper()
+	matches, err := filepath.Glob(pattern)
+	require.NoError(t, err)
+	assert.Len(t, matches, want, pattern)
+}
+
+func testOrigin(name string) string {
+	return "docker://registry.example.com/test/" + name + ":v1"
+}
+
+func testDest(name string) string {
+	return "docker://localhost:55000/test/" + name + ":v1"
+}
+
+func testImage(name string, imgType v2alpha1.ImageType) v2alpha1.CopyImageSchema {
+	return v2alpha1.CopyImageSchema{Origin: testOrigin(name), Source: testOrigin(name), Destination: testDest(name), Type: imgType}
+}
+
+func testCatalog() v2alpha1.CopyImageSchema {
+	catalog := testImage("catalog", v2alpha1.TypeOperatorCatalog)
+	catalog.RebuiltTag = "rebuilt"
+	return catalog
+}
+
+// typedCollector returns typed images from the collector of their type, so that the
+// totals computed by CollectAll match the images copied by the batch worker.
+type typedCollector struct {
+	release, operator, additional, helm []v2alpha1.CopyImageSchema
+}
+
+func (c typedCollector) ReleaseImageCollector(context.Context) (v2alpha1.CollectorSchema, error) {
+	return v2alpha1.CollectorSchema{AllImages: c.release}, nil
+}
+
+func (c typedCollector) GraphImage() (string, error) { return "", nil }
+
+func (c typedCollector) ReleaseImage(context.Context) (string, error) { return "", nil }
+
+func (c typedCollector) OperatorImageCollector(context.Context) (v2alpha1.CollectorSchema, error) {
+	return v2alpha1.CollectorSchema{AllImages: c.operator}, nil
+}
+
+func (c typedCollector) AdditionalImagesCollector(context.Context) (v2alpha1.CollectorSchema, error) {
+	return v2alpha1.CollectorSchema{AllImages: c.additional}, nil
+}
+
+func (c typedCollector) HelmImageCollector(context.Context) (v2alpha1.CollectorSchema, error) {
+	return v2alpha1.CollectorSchema{AllImages: c.helm}, nil
+}
+
+// failingMirror fails to copy the test images with the given names.
+type failingMirror []string
+
+func (m failingMirror) Run(_ context.Context, src, _ string, _ mirror.Mode, _ *mirror.CopyOptions) error {
+	if slices.ContainsFunc(m, func(name string) bool { return src == testOrigin(name) }) {
+		return errors.New("manifest unknown")
+	}
+	return nil
+}
+
+func (m failingMirror) Check(context.Context, string, *mirror.CopyOptions, bool) (bool, error) {
+	return true, nil
+}
+
+type recordingArchiver struct {
+	err           error
+	called        bool
+	schema        v2alpha1.CollectorSchema
+	updateHistory bool
+}
+
+func (a *recordingArchiver) BuildArchive(_ context.Context, schema v2alpha1.CollectorSchema, onBlobsGathered func(), updateHistory bool) error {
+	a.called = true
+	a.schema = schema
+	a.updateHistory = updateHistory
+	if onBlobsGathered != nil {
+		onBlobsGathered()
+	}
+	return a.err
+}
+
+type recordingLogger struct {
+	clog.PluggableLoggerInterface
+	mu    sync.Mutex
+	infos []string
+}
+
+func (l *recordingLogger) Info(msg string, val ...any) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.infos = append(l.infos, fmt.Sprintf(msg, val...))
+}
+
+func (l *recordingLogger) contains(substr string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return slices.ContainsFunc(l.infos, func(info string) bool { return strings.Contains(info, substr) })
 }

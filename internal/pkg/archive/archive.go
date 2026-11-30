@@ -73,7 +73,11 @@ func NewMirrorArchive(opts *mirror.CopyOptions, destination, iscPath, workingDir
 // needing the local registry) and before working-dir - which includes the registry's
 // still-open log file - is archived. This lets callers stop the registry at the right
 // time, avoiding a race between the tar header size and the log file still growing.
-func (o *MirrorArchive) BuildArchive(ctx context.Context, schema v2alpha1.CollectorSchema, onBlobsGathered func()) error {
+//
+// updateHistory records the archived blobs in the history, so that the next archive
+// only contains new blobs. It must be false for an archive of a partially failed
+// mirroring, which a retry could replace (OCPBUGS-148333).
+func (o *MirrorArchive) BuildArchive(ctx context.Context, schema v2alpha1.CollectorSchema, onBlobsGathered func(), updateHistory bool) error {
 	if err := o.createTarball(); err != nil {
 		return fmt.Errorf("unable to create the mirror archive: %w", err)
 	}
@@ -115,11 +119,17 @@ func (o *MirrorArchive) BuildArchive(ctx context.Context, schema v2alpha1.Collec
 		return fmt.Errorf("unable to add image set configuration to the archive : %w", err)
 	}
 	// 6 - update history file with addedBlobs
-	_, err = o.history.Append(addedBlobs)
-	if err != nil {
+	return o.appendHistory(addedBlobs, updateHistory)
+}
+
+func (o *MirrorArchive) appendHistory(addedBlobs sets.Set[string], updateHistory bool) error {
+	if !updateHistory {
+		o.logger.Warn("[archive] the archived images are not recorded in the history: the next archive includes them again")
+		return nil
+	}
+	if _, err := o.history.Append(addedBlobs); err != nil {
 		return fmt.Errorf("unable to update history metadata: %w", err)
 	}
-
 	return nil
 }
 

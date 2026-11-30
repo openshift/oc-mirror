@@ -127,8 +127,12 @@ var _ = Describe("secure policy", func() {
 		By("verifying the unsigned additional image was never written to the local cache")
 		expectNoRepositoryInLocalCache(cacheDir, additionalImageRepo)
 
-		By("verifying no tar archive was produced, since the additional image failed to mirror")
-		expectNoTarArchive(workDir)
+		By("verifying the archive contains the signed catalog but not the rejected additional image (OCPBUGS-148333)")
+		entries := listTarEntries(findSingleMirrorTar(workDir, "m2d"))
+		expectTarContainsPath(entries, tarRepositoriesPath+catalogRepo+"/_manifests/tags/"+catalogTag)
+		catalogDigest := strings.TrimPrefix(expectedImages[0].DigestStr(), "sha256:")
+		expectTarContainsPath(entries, "docker/registry/v2/blobs/sha256/"+catalogDigest[:2]+"/"+catalogDigest+"/data")
+		expectTarDoesNotContainPath(entries, additionalImageRepo)
 	})
 })
 

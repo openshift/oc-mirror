@@ -1,0 +1,8 @@
+kind: ImageSetConfiguration
+apiVersion: mirror.openshift.io/v2alpha1
+mirror:
+  operators:
+    - catalog: ${ORIGIN_REGISTRY}/oc-mirror/oc-mirror-dev:test-catalog-missing-related-image
+      packages:
+        - name: foo
+        - name: baz

@@ -48,6 +48,7 @@ import (
 	"github.com/openshift/oc-mirror/v2/internal/pkg/customsort"
 	"github.com/openshift/oc-mirror/v2/internal/pkg/delete"
 	"github.com/openshift/oc-mirror/v2/internal/pkg/emoji"
+	"github.com/openshift/oc-mirror/v2/internal/pkg/errcode"
 	"github.com/openshift/oc-mirror/v2/internal/pkg/helm"
 	"github.com/openshift/oc-mirror/v2/internal/pkg/image"
 	"github.com/openshift/oc-mirror/v2/internal/pkg/imagebuilder"
@@ -937,8 +938,13 @@ func (o *ExecutorSchema) RunMirrorToDisk(cmd *cobra.Command, args []string) erro
 	}
 
 	// call the batch worker
-	// NOTE: we will check for batch errors at the end
+	// NOTE: only release (or unexpected) batch errors stop here. When only operator,
+	// additional or helm images failed, the copied images are still archived and the
+	// batch error is returned at the end (OCPBUGS-148333).
 	copiedSchema, batchError := o.Batch.Worker(cmd.Context(), collectorSchema, *o.Opts)
+	if err := stopBeforeArchive(batchError, copiedSchema); err != nil {
+		return err
+	}
 
 	// OCPBUGS-45580: add the rebuilt catalog image to the collectorSchema so that
 	// it also gets added to the archive. When using the GCRCatalogBuilder implementation,
@@ -947,16 +953,31 @@ func (o *ExecutorSchema) RunMirrorToDisk(cmd *cobra.Command, args []string) erro
 	if _, ok := o.CatalogBuilder.(*imagebuilder.GCRCatalogBuilder); ok {
 		copiedSchema, err = addRebuiltCatalogs(copiedSchema)
 		if err != nil {
-			return err
+			return joinBatchError(err, batchError)
 		}
-	}
-
-	if batchError != nil {
-		return batchError
 	}
 
 	o.createConfigsWithPinnedCatalogs()
 
+	if err := o.writeArchiveMetadata(copiedSchema); err != nil {
+		return joinBatchError(err, batchError)
+	}
+
+	o.Log.Info(emoji.Package + " Preparing the tarball archive...")
+	// The registry is stopped via callback once BuildArchive no longer needs it (see
+	// BuildArchive's doc comment), and before it archives working-dir/logs/registry-*.log.
+	// The archive of a partially failed mirroring must not update the history: a retry
+	// removes it, and the next archive must still include its images.
+	updateHistory := batchError == nil
+	archiveErr := o.MirrorArchiver.BuildArchive(cmd.Context(), copiedSchema, func() {
+		o.stopLocalRegistry(cmd.Context())
+	}, updateHistory)
+	return joinBatchError(archiveErr, batchError)
+}
+
+// writeArchiveMetadata records, in the workspace that gets archived, the oc-mirror
+// version and the operand platform decisions of the copied images.
+func (o *ExecutorSchema) writeArchiveMetadata(copied v2alpha1.CollectorSchema) error {
 	if err := version.WriteVersionMetadata(o.Opts.Global.WorkingDir, version.Get()); err != nil {
 		o.Log.Warn("unable to write oc-mirror version metadata: %v", err)
 	} else {
@@ -965,17 +986,32 @@ func (o *ExecutorSchema) RunMirrorToDisk(cmd *cobra.Command, args []string) erro
 
 	// Written on every run: a reused workspace may hold an earlier record, and
 	// disk-to-mirror would then exclude images this run copied.
-	if err := skipped.WriteOperandPlatforms(o.Opts.Global.WorkingDir, copiedSchema.OperandPlatforms); err != nil {
+	if err := skipped.WriteOperandPlatforms(o.Opts.Global.WorkingDir, copied.OperandPlatforms); err != nil {
 		return fmt.Errorf("unable to record skipped images: %w", err)
 	}
-	o.Log.Debug("recorded %d operand platform decisions", len(copiedSchema.OperandPlatforms))
+	o.Log.Debug("recorded %d operand platform decisions", len(copied.OperandPlatforms))
+	return nil
+}
 
-	o.Log.Info(emoji.Package + " Preparing the tarball archive...")
-	// The registry is stopped via callback once BuildArchive no longer needs it (see
-	// BuildArchive's doc comment), and before it archives working-dir/logs/registry-*.log.
-	return o.MirrorArchiver.BuildArchive(cmd.Context(), copiedSchema, func() {
-		o.stopLocalRegistry(cmd.Context())
-	})
+// stopBeforeArchive returns the batch error when mirror to disk must stop without
+// building an archive: a release image failed, the error is not a batch error, or no
+// image was copied (the archive takes its image blobs from the copied images only).
+// It returns nil when there is no batch error, or when only operator, additional or
+// helm images failed, so that the copied images are still archived.
+func stopBeforeArchive(batchErr error, copied v2alpha1.CollectorSchema) error {
+	if batchErr == nil {
+		return nil
+	}
+	var be *batch.BatchError
+	if !errors.As(batchErr, &be) {
+		return batchErr
+	}
+	const nonCritical = errcode.OperatorErr | errcode.AdditionalImgErr | errcode.HelmErr
+	code := be.ExitCode()
+	if code == 0 || code&^nonCritical != 0 || len(copied.AllImages) == 0 {
+		return batchErr
+	}
+	return nil
 }
 
 // RunMirrorToMirror - execute the mirror to mirror functionality

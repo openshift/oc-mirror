@@ -1,0 +1,22 @@
+---
+# The operand is pinned by digest so that it is only found missing when it is
+# copied, after the catalog has been collected.
+image: ${ORIGIN_REGISTRY}/oc-mirror/oc-mirror-dev:foo-bundle-v0.2.0
+name: foo.v0.2.0-missing-related-image
+package: foo
+properties:
+- type: olm.gvk
+  value:
+    group: test.foo
+    kind: Foo
+    version: v1
+- type: olm.package
+  value:
+    packageName: foo
+    version: 0.2.0
+relatedImages:
+- image: ${ORIGIN_REGISTRY}/oc-mirror/oc-mirror-dev:foo-bundle-v0.2.0
+  name: ""
+- image: ${ORIGIN_REGISTRY}/oc-mirror/missing-operand@sha256:0000000000000000000000000000000000000000000000000000000000000001
+  name: operand
+schema: olm.bundle
