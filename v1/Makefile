@@ -26,11 +26,14 @@ LIBDM_BUILD_TAG = $(shell ../hack/libdm_tag.sh)
 LIBSUBID_BUILD_TAG = $(shell ../hack/libsubid_tag.sh)
 BTRFS_BUILD_TAG = $(shell ../hack/btrfs_tag.sh) $(shell ../hack/btrfs_installed_tag.sh)
 
+# Use pure-Go OpenPGP
+OPENPGP_TAG ?= containers_image_openpgp
+
 ifeq ($(CGO_ENABLED), 0)
-	override BTRFS_BUILD_TAG = exclude_graphdriver_devicemapper exclude_graphdriver_btrfs containers_image_openpgp
+	override BTRFS_BUILD_TAG = exclude_graphdriver_devicemapper exclude_graphdriver_btrfs
 endif
 
-GO_BUILD_FLAGS = -tags "json1 $(BTRFS_BUILD_TAG) $(LIBDM_BUILD_TAG) $(LIBSUBID_BUILD_TAG)"
+GO_BUILD_FLAGS = -tags "json1 $(BTRFS_BUILD_TAG) $(LIBDM_BUILD_TAG) $(LIBSUBID_BUILD_TAG) $(OPENPGP_TAG)"
 GO_BUILD_BINDIR :=./bin
 
 all: tidy test-unit build
