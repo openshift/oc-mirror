@@ -159,7 +159,10 @@ func createFileWithProgress(parentDir string, header *tar.Header, reader *tar.Re
 	if err != nil {
 		return err
 	}
-	proxyReader := bar.ProxyReader(reader)
+	proxyReader, err := bar.ProxyReader(reader)
+	if err != nil {
+		return fmt.Errorf("unable to create progress reader: %w", err)
+	}
 	defer proxyReader.Close()
 	return tarutils.WriteFile(descriptor, proxyReader, header.FileInfo().Mode(), header.Size)
 }
