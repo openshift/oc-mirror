@@ -174,9 +174,9 @@ func TestPackageFilter_FilterCatalog(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			var inCatalog *declcfg.DeclarativeConfig = nil
+			var inCatalog *declcfg.DeclarativeConfig
 			if tt.catalog != nil {
-				inCatalog = &*tt.catalog
+				inCatalog = tt.catalog
 			}
 			actual, err := tt.filter.FilterCatalog(context.Background(), inCatalog)
 			require.NoError(t, err)

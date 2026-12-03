@@ -41,6 +41,7 @@ func nullLogger() *logrus.Entry {
 	return logrus.NewEntry(l)
 }
 
+//nolint:ireturn // Interface return is intentional API design for CatalogFilter.
 func NewFilter(config FilterConfiguration, filterOpts ...FilterOption) filter_package.CatalogFilter {
 	opts := filterOptions{
 		Log: nullLogger(),
@@ -68,6 +69,7 @@ func NewFilter(config FilterConfiguration, filterOpts ...FilterOption) filter_pa
 	}
 }
 
+//nolint:cyclop // Pre-existing complexity absorbed from sherine-k/catalog-filter.
 func (f *filter) FilterCatalog(_ context.Context, fbc *declcfg.DeclarativeConfig) (*declcfg.DeclarativeConfig, error) {
 	if fbc == nil {
 		return nil, nil
@@ -112,7 +114,7 @@ func (f *filter) FilterCatalog(_ context.Context, fbc *declcfg.DeclarativeConfig
 	for i, pkg := range fbc.Packages {
 		pkgConfig := f.pkgConfigs[pkg.Name]
 		if err := setDefaultChannel(&fbc.Packages[i], pkgConfig, remainingChannels[pkg.Name]); err != nil {
-			return nil, fmt.Errorf("invalid default channel configuration for package %q: %v", pkg.Name, err)
+			return nil, fmt.Errorf("invalid default channel configuration for package %q: %w", pkg.Name, err)
 		}
 	}
 
@@ -123,7 +125,7 @@ func (f *filter) FilterCatalog(_ context.Context, fbc *declcfg.DeclarativeConfig
 			}
 			var pkg property.Package
 			if err := json.Unmarshal(p.Value, &pkg); err != nil {
-				return nil, err
+				return nil, fmt.Errorf("unmarshalling package property: %w", err)
 			}
 			return mmsemver.StrictNewVersion(pkg.Version)
 		}
@@ -148,6 +150,7 @@ func (f *filter) FilterCatalog(_ context.Context, fbc *declcfg.DeclarativeConfig
 	for i, fbcCh := range fbc.Channels {
 		keepEntries := sets.New[string]()
 		chConfig, ok := f.chConfigs[fbcCh.Package][fbcCh.Name]
+		//nolint:nestif // Pre-existing nesting complexity absorbed from sherine-k/catalog-filter.
 		if !ok || chConfig.VersionRange == "" {
 			for _, e := range fbcCh.Entries {
 				keepEntries.Insert(e.Name)
@@ -159,7 +162,7 @@ func (f *filter) FilterCatalog(_ context.Context, fbc *declcfg.DeclarativeConfig
 		} else if chConfig.VersionRange != "" {
 			versionRange, err := mmsemver.NewConstraint(chConfig.VersionRange)
 			if err != nil {
-				return nil, fmt.Errorf("error parsing version range: %v", err)
+				return nil, fmt.Errorf("error parsing version range: %w", err)
 			}
 			ch, err := newChannel(fbcCh, f.opts.Log)
 			if err != nil {

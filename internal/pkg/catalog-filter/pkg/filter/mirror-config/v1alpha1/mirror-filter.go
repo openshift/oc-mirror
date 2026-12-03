@@ -8,10 +8,10 @@ import (
 	"strings"
 
 	mmsemver "github.com/Masterminds/semver/v3"
+	"github.com/operator-framework/operator-registry/alpha/declcfg"
 	"github.com/sirupsen/logrus"
 	"k8s.io/apimachinery/pkg/util/sets"
 
-	"github.com/operator-framework/operator-registry/alpha/declcfg"
 	"github.com/openshift/oc-mirror/v2/internal/pkg/catalog-filter/pkg/filter"
 )
 
@@ -46,6 +46,7 @@ func InFull(full bool) FilterOption {
 	}
 }
 
+//nolint:ireturn // Interface return is intentional API design for CatalogFilter.
 func NewMirrorFilter(config FilterConfiguration, filterOpts ...FilterOption) filter.CatalogFilter {
 	opts := filterOptions{
 		Log: nullLogger(),
@@ -79,6 +80,8 @@ func NewMirrorFilter(config FilterConfiguration, filterOpts ...FilterOption) fil
 // * For each bundle on the replaces chain, add that bundle's skips names to the inChain set.
 // * Make a set called allEntries containing the names of entry in the channel.
 // * Subtract inChain from allEntries . If items remain in allEntries, fail (there are some dangling bundles)
+//
+//nolint:cyclop // Pre-existing complexity absorbed from sherine-k/catalog-filter.
 func (f *mirrorFilter) FilterCatalog(ctx context.Context, fbc *declcfg.DeclarativeConfig) (*declcfg.DeclarativeConfig, error) {
 	if fbc == nil {
 		return nil, nil
@@ -99,7 +102,7 @@ func (f *mirrorFilter) FilterCatalog(ctx context.Context, fbc *declcfg.Declarati
 		pkgConfig, exists := f.pkgConfigs[pkg.Name]
 		if exists {
 			if err := setDefaultChannel(&pkg, pkgConfig, catalogIndex.ChannelNames[pkg.Name]); err != nil {
-				return nil, fmt.Errorf("invalid default channel configuration for package %q: %v", pkg.Name, err)
+				return nil, fmt.Errorf("invalid default channel configuration for package %q: %w", pkg.Name, err)
 			}
 			// TODO: not sure the following line is necessary
 			filteredFBC.Packages[pkgIndex].DefaultChannel = pkg.DefaultChannel
@@ -116,9 +119,9 @@ func (f *mirrorFilter) FilterCatalog(ctx context.Context, fbc *declcfg.Declarati
 		}
 		switch {
 		case f.opts.Full && versionRange != "":
-			return nil, fmt.Errorf("Full: true cannot be mixed with versionRange")
+			return nil, fmt.Errorf("full: true cannot be mixed with versionRange")
 		case f.opts.Full && len(f.pkgConfigs[ch.Package].SelectedBundles) > 0:
-			return nil, fmt.Errorf("Full: true cannot be mixed with filtering by bundle selection")
+			return nil, fmt.Errorf("full: true cannot be mixed with filtering by bundle selection")
 		case len(f.pkgConfigs[ch.Package].SelectedBundles) > 0 && versionRange != "":
 			return nil, fmt.Errorf("filtering by versionRange cannot be mixed with filtering by bundle selection")
 		case len(f.pkgConfigs[ch.Package].SelectedBundles) > 0:
@@ -146,7 +149,7 @@ func (f *mirrorFilter) FilterCatalog(ctx context.Context, fbc *declcfg.Declarati
 				// we probably want to remove a channel that is empty? but not sure.
 				_, err := newChannel(filteredFBC.Channels[channelIndex], f.opts.Log)
 				if err != nil {
-					return nil, fmt.Errorf("filtering on the selected bundles leads to invalidating channel %q for package %q: %v", ch.Name, ch.Package, err)
+					return nil, fmt.Errorf("filtering on the selected bundles leads to invalidating channel %q for package %q: %w", ch.Name, ch.Package, err)
 				}
 			}
 		case f.opts.Full:
@@ -160,7 +163,7 @@ func (f *mirrorFilter) FilterCatalog(ctx context.Context, fbc *declcfg.Declarati
 			keepEntries := sets.New[string]()
 			rangeConstraint, err := mmsemver.NewConstraint(versionRange)
 			if err != nil {
-				return nil, fmt.Errorf("error parsing version range: %v", err)
+				return nil, fmt.Errorf("error parsing version range: %w", err)
 			}
 
 			/*OCPBUGS-61497:
@@ -199,7 +202,7 @@ func (f *mirrorFilter) FilterCatalog(ctx context.Context, fbc *declcfg.Declarati
 		default:
 			filteredChannel, chHead, err := f.filterChannelHead(ch, catalogIndex)
 			if err != nil {
-				return nil, fmt.Errorf("package %q channel %q unable to filter head of channel: %v", ch.Package, ch.Name, err)
+				return nil, fmt.Errorf("package %q channel %q unable to filter head of channel: %w", ch.Package, ch.Name, err)
 			}
 			filteredFBC.Channels[channelIndex] = filteredChannel
 			if _, ok := keepBundles[ch.Package]; !ok {
@@ -297,6 +300,7 @@ func setDefaultChannel(pkg *declcfg.Package, pkgConfig Package, channels sets.Se
 	return nil
 }
 
+//nolint:cyclop // Pre-existing complexity absorbed from sherine-k/catalog-filter.
 func (f *mirrorFilter) filterByPackageAndChannels(fbc, filteredFBC *declcfg.DeclarativeConfig) {
 	filteredFBC.Packages = []declcfg.Package{}
 	for _, pkg := range fbc.Packages {
@@ -349,42 +353,6 @@ func (f *mirrorFilter) filterByPackageAndChannels(fbc, filteredFBC *declcfg.Decl
 	if len(filteredFBC.Others) == 0 {
 		filteredFBC.Others = nil
 	}
-	return
-}
-
-func keepPackageDefaultChannel(fbc *declcfg.DeclarativeConfig, pkg declcfg.Package, index operatorIndex) error {
-	defaultChan := declcfg.Channel{
-		Name:    pkg.DefaultChannel,
-		Package: pkg.Name,
-	}
-	slices.SortFunc(index.Channels[pkg.Name], compareChannels)
-	channelIndex, exists := slices.BinarySearchFunc(index.Channels[pkg.Name], defaultChan, compareChannels)
-	if exists {
-		if fbc.Channels == nil {
-			fbc.Channels = []declcfg.Channel{index.Channels[pkg.Name][channelIndex]}
-		} else if len(index.Channels[pkg.Name]) == 0 {
-			fbc.Channels = append(fbc.Channels, index.Channels[pkg.Name][channelIndex])
-		} else {
-			fbc.Channels = slices.DeleteFunc(fbc.Channels, func(ch declcfg.Channel) bool {
-				if ch.Package == pkg.Name {
-					return ch.Name != index.Channels[pkg.Name][channelIndex].Name
-				}
-				return false
-			})
-		}
-	} else {
-		return fmt.Errorf("default channel %s not found for package %s", pkg.DefaultChannel, pkg.Name)
-	}
-	return nil
-}
-
-func compareChannels(a, b declcfg.Channel) int {
-	comparison := strings.Compare(a.Package, b.Package)
-	if comparison != 0 {
-		return comparison
-	} else {
-		return strings.Compare(a.Name, b.Name)
-	}
 }
 
 func compareBundles(a, b declcfg.Bundle) int {
@@ -397,7 +365,7 @@ func compareBundles(a, b declcfg.Bundle) int {
 }
 
 func bundleNames(bundles []SelectedBundle) []string {
-	bundleNames := []string{}
+	bundleNames := make([]string, 0, len(bundles))
 	for _, bundle := range bundles {
 		bundleNames = append(bundleNames, bundle.Name)
 	}

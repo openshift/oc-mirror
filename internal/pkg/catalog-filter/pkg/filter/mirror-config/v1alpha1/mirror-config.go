@@ -56,11 +56,11 @@ type SelectedBundle struct {
 func LoadFilterConfiguration(r io.Reader) (*FilterConfiguration, error) {
 	data, err := io.ReadAll(r)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("reading filter configuration: %w", err)
 	}
 	cfg := &FilterConfiguration{}
 	if err := yaml.Unmarshal(data, cfg); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("unmarshalling filter configuration: %w", err)
 	}
 	if err := cfg.Validate(); err != nil {
 		return nil, err
@@ -68,6 +68,7 @@ func LoadFilterConfiguration(r io.Reader) (*FilterConfiguration, error) {
 	return cfg, nil
 }
 
+//nolint:cyclop // Pre-existing complexity absorbed from sherine-k/catalog-filter.
 func (f *FilterConfiguration) Validate() error {
 	var errs []error
 	if f.APIVersion != FilterAPIVersion {
@@ -86,7 +87,7 @@ func (f *FilterConfiguration) Validate() error {
 		if pkg.VersionRange != "" {
 			_, err := semver.NewConstraint(pkg.VersionRange)
 			if err != nil {
-				errs = append(errs, fmt.Errorf("package %q at index [%d] is invalid: versionRange is not in valid semantic versionning format: %v", pkg.Name, i, err))
+				errs = append(errs, fmt.Errorf("package %q at index [%d] is invalid: versionRange is not in valid semantic versionning format: %w", pkg.Name, i, err))
 			}
 		}
 		for j, channel := range pkg.Channels {
@@ -99,7 +100,7 @@ func (f *FilterConfiguration) Validate() error {
 			if channel.VersionRange != "" {
 				_, err := semver.NewConstraint(channel.VersionRange)
 				if err != nil {
-					errs = append(errs, fmt.Errorf("package %q at index [%d] is invalid: channel %q at index [%d] is invalid: versionRange is not in valid semantic versionning format: %v", pkg.Name, i, channel.Name, j, err))
+					errs = append(errs, fmt.Errorf("package %q at index [%d] is invalid: channel %q at index [%d] is invalid: versionRange is not in valid semantic versionning format: %w", pkg.Name, i, channel.Name, j, err))
 				}
 			}
 		}
