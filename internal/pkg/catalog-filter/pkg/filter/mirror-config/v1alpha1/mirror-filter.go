@@ -12,7 +12,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/sets"
 
 	"github.com/operator-framework/operator-registry/alpha/declcfg"
-	"github.com/sherine-k/catalog-filter/pkg/filter"
+	"github.com/openshift/oc-mirror/v2/internal/pkg/catalog-filter/pkg/filter"
 )
 
 type filterOptions struct {

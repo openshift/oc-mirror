@@ -14,7 +14,7 @@ import (
 	"github.com/operator-framework/operator-registry/alpha/declcfg"
 	"github.com/operator-framework/operator-registry/alpha/property"
 
-	filter_package "github.com/sherine-k/catalog-filter/pkg/filter"
+	filter_package "github.com/openshift/oc-mirror/v2/internal/pkg/catalog-filter/pkg/filter"
 )
 
 func TestFilter_KeepMeta(t *testing.T) {
