@@ -25,6 +25,7 @@ type channel struct {
 	log  *logrus.Entry
 }
 
+// nolint:cyclop // Pre-existing complexity absorbed from sherine-k/catalog-filter.
 func newChannel(ch declcfg.Channel, log *logrus.Entry) (*channel, error) {
 	if len(ch.Entries) == 0 {
 		return nil, errors.New("channel has no entries")
@@ -130,7 +131,7 @@ func newChannel(ch declcfg.Channel, log *logrus.Entry) (*channel, error) {
 			// If a channelEntry is both in the `Replaces` and `Skips` list of
 			// `cur`, it will be removed from the `incoming` map in the
 			// one of the 2 checks. However because Golang maps return 0-value
-			// for non-existent keys, we need to explicitely check the entry
+			// for non-existent keys, we need to explicitly check the entry
 			// has not been already removed before we add it to the queue. If
 			// we don't, the queue will end up with many duplicates of the same
 			// entry. For channels with many entries and long skip/replaces
@@ -180,6 +181,8 @@ func newChannel(ch declcfg.Channel, log *logrus.Entry) (*channel, error) {
 //     of version range matches at or below them, we will use the bundle lowest in the replaces chain.
 //   - The tail will be the first bundle in the replaces chain whose version range match count is 0. The tail is not
 //     included in the new chain.
+//
+// nolint:cyclop // Pre-existing complexity absorbed from sherine-k/catalog-filter.
 func (c *channel) filterByVersionRange(versionRange *mmsemver.Constraints, versionMap map[string]*mmsemver.Version) sets.Set[string] {
 	keepEntries := sets.New[string]()
 
@@ -255,5 +258,4 @@ func countUniqueTailBundlesInRange(entry *channelEntry, versionConstraints *mmse
 	}
 
 	counts[entry.Name] = count
-	return
 }

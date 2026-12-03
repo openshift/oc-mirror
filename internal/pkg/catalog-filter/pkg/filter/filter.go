@@ -11,6 +11,8 @@ import (
 
 // NewPackageFilter returns a CatalogFilter that keeps package, channel, bundle, deprecation, and other
 // meta objects for the given package names. All objects for all other packages are removed.
+//
+//nolint:ireturn // Interface return is intentional API design for CatalogFilter.
 func NewPackageFilter(keepPackages ...string) CatalogFilter {
 	return &packageFilter{keepPackages: sets.New[string](keepPackages...)}
 }

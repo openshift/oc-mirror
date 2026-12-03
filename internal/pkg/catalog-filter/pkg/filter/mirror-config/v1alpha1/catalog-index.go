@@ -42,6 +42,7 @@ func newOperatorIndex() operatorIndex {
 	return operatorConfig
 }
 
+//nolint:cyclop // Pre-existing complexity absorbed from sherine-k/catalog-filter.
 func indexFromDeclCfg(cfg *declcfg.DeclarativeConfig) (operatorIndex, error) {
 
 	index := newOperatorIndex()
@@ -98,9 +99,13 @@ func getBundleVersion(b declcfg.Bundle) (*mmsemver.Version, error) {
 		}
 		var pkg property.Package
 		if err := json.Unmarshal(p.Value, &pkg); err != nil {
-			return nil, err
+			return nil, fmt.Errorf("unmarshalling package property: %w", err)
 		}
-		return mmsemver.StrictNewVersion(pkg.Version)
+		v, err := mmsemver.StrictNewVersion(pkg.Version)
+		if err != nil {
+			return nil, fmt.Errorf("parsing version %q: %w", pkg.Version, err)
+		}
+		return v, nil
 	}
 	return nil, fmt.Errorf("bundle %q in package %q has no package property", b.Name, b.Package)
 }
