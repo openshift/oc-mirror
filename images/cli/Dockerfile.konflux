@@ -1,13 +1,7 @@
-# Dockerfile for the Konflux CDN release pipeline: builds oc-mirror binaries for the
-# native architecture of the build worker on RHEL 8/9, packages them as compressed
-# tarballs in /releases/ for push-artifacts-to-cdn.
-#
-# Each build produces two archives for its own architecture, named with the Go
-# architecture name (for example amd64 or s390x):
-#   /releases/oc-mirror-rhel8-linux-<arch>.tar.gz
-#   /releases/oc-mirror-rhel9-linux-<arch>.tar.gz
-# The release pipeline is expected to run this build on a worker of each supported
-# architecture and collect the archives from all of them.
+# Dockerfile for the Konflux pipeline: builds oc-mirror binaries for the native
+# architecture of the build worker on RHEL 8/9. The final image serves both as a
+# runnable oc-mirror CLI container (/usr/bin/oc-mirror) and as a CDN delivery
+# container with compressed tarballs in /releases/ for push-artifacts-to-cdn.
 #
 # The binaries (v2 and the embedded v1) are built with CGO_ENABLED=1 and
 # GOEXPERIMENT=strictfipsruntime so they use the Red Hat Go toolchain's OpenSSL-based
@@ -43,8 +37,11 @@ RUN git config --global --add safe.directory /go/src/github.com/openshift/oc-mir
     mkdir -p /output && \
     tar -czf "/output/oc-mirror-rhel9-linux-${arch}.tar.gz" -C bin oc-mirror
 
-# Stage 3: Final delivery image for push-artifacts-to-cdn
+# Stage 3: Runnable container image with the oc-mirror CLI
 FROM registry.access.redhat.com/ubi9/ubi-minimal:latest
+COPY --from=builder_rhel8 /go/src/github.com/openshift/oc-mirror/bin/oc-mirror /usr/bin/oc-mirror.rhel8
+COPY --from=builder_rhel9 /go/src/github.com/openshift/oc-mirror/bin/oc-mirror /usr/bin/oc-mirror
+COPY --from=builder_rhel9 /go/src/github.com/openshift/oc-mirror/bin/oc-mirror /usr/bin/oc-mirror.rhel9
 RUN mkdir -p /releases/
 COPY --from=builder_rhel8 /output/ /releases/
 COPY --from=builder_rhel9 /output/ /releases/
@@ -55,7 +52,8 @@ LABEL vendor="Red Hat, Inc." \
       com.redhat.component="oc-mirror" \
       version="1.0.0" \
       release="1" \
-      summary="oc-mirror CLI tool transport container" \
+      summary="oc-mirror CLI tool" \
       description="OpenShift is a platform for developing, building, and deploying containerized applications." \
       io.k8s.display-name="oc-mirror" \
       io.openshift.tags="openshift,cli,mirror"
+ENTRYPOINT ["/usr/bin/oc-mirror"]
