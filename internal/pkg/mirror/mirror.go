@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"strings"
@@ -237,6 +238,7 @@ func retryOptionsFrom(opts *CopyOptions) *retry.Options {
 // package qualifier keeps the two distinct, so there is no conflict.
 func IsErrorRetryable(err error) bool {
 	var httpError docker.UnexpectedHTTPStatusError
+	var dnsError *net.DNSError
 	switch {
 	case err == nil:
 		return false
@@ -244,6 +246,12 @@ func IsErrorRetryable(err error) bool {
 		return true
 	case errors.Is(err, context.Canceled):
 		return false
+	case errors.As(err, &dnsError):
+		// SERVFAIL ("server misbehaving") and DNS timeouts set IsTemporary
+		// or IsTimeout. containers/common only checks Timeout() and then
+		// unwraps, which drops the temporary flag. NXDOMAIN is neither and
+		// is not retried. The budget is 5 unless --retry-times sets another count.
+		return dnsError.IsTemporary || dnsError.IsTimeout
 	case errors.Is(err, docker.ErrTooManyRequests):
 		// Bare 429 sentinel from httpResponseToError; retryable by neither this
 		// switch nor go.podman.io/common.
