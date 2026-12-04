@@ -19,7 +19,9 @@ type BlobsGatherer interface {
 type Archiver interface {
 	// BuildArchive creates the mirror archive. onBlobsGathered, if non-nil, is called
 	// once the local registry is no longer needed, before working-dir is archived.
-	BuildArchive(ctx context.Context, schema v2alpha1.CollectorSchema, onBlobsGathered func()) error
+	// updateHistory records the archived blobs in the history, so that the next
+	// archive does not include them again.
+	BuildArchive(ctx context.Context, schema v2alpha1.CollectorSchema, onBlobsGathered func(), updateHistory bool) error
 }
 
 type UnArchiver interface {

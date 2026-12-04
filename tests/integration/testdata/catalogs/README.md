@@ -157,6 +157,26 @@ parsing, so it doesn't need to point at a real image.
       (`registry.example.com/foo/operand-missing-tag`)
 
 
+## test-catalog-missing-related-image
+
+Used to test OCPBUGS-148333: mirrorToDisk still archives the mirrored images when
+an operator related image fails to be copied. The catalog is collected without
+errors, but one related image does not exist, so it only fails when it is copied.
+The missing operand is pinned by a digest that no image has, so collection does
+not need to resolve it.
+
+### Contents
+ * Packages: foo, baz
+ * Channels:
+    - foo: beta
+    - baz: stable
+ * Bundles:
+    - foo.v0.2.0-missing-related-image: written in full, it reuses the
+      `foo-bundle-v0.2.0` image and has the related image
+      `${ORIGIN_REGISTRY}/oc-mirror/missing-operand@sha256:00...01`, which is not built
+    - baz.v1.0.0: valid, built from `testdata/bundles/baz-bundle-v1.0.0`
+
+
 ## test-catalog-tag-digest-collision
 
 Reproduces the tag+digest cache collision (an operator's related images reference the

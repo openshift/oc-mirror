@@ -1,0 +1,5 @@
+schema: olm.channel
+package: baz
+name: stable
+entries:
+  - name: baz.v1.0.0

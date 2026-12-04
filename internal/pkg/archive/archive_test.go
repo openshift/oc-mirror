@@ -81,7 +81,7 @@ func TestArchive_BuildArchive(t *testing.T) {
 				Origin:      consts.DockerProtocol + "registry.redhat.io/ubi8/ubi:latest",
 			},
 		}
-		err = ma.BuildArchive(context.Background(), v2alpha1.CollectorSchema{AllImages: images}, nil)
+		err = ma.BuildArchive(context.Background(), v2alpha1.CollectorSchema{AllImages: images}, nil, true)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -104,7 +104,7 @@ func TestArchive_BuildArchive(t *testing.T) {
 				Origin:      consts.DockerProtocol + "registry.redhat.io/ubi8/ubi:latest",
 			},
 		}
-		err = ma.BuildArchive(context.Background(), v2alpha1.CollectorSchema{AllImages: images}, nil)
+		err = ma.BuildArchive(context.Background(), v2alpha1.CollectorSchema{AllImages: images}, nil, true)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -112,6 +112,45 @@ func TestArchive_BuildArchive(t *testing.T) {
 		assert.FileExists(t, archName, "archive should exist")
 		assertContents(t, archName, expectedTarContents)
 	})
+}
+
+// OCPBUGS-148333: the archive of a partially failed mirroring must not update the history.
+func TestArchive_BuildArchiveHistory(t *testing.T) {
+	for _, updateHistory := range []bool{true, false} {
+		t.Run(fmt.Sprintf("updateHistory=%t", updateHistory), func(t *testing.T) {
+			testFolder := t.TempDir()
+			ma, err := newMirrorArchiveWithMocks(testFolder, defaultSegSize*segMultiplier, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			hist := &recordingHistory{}
+			ma.history = hist
+
+			images := []v2alpha1.CopyImageSchema{
+				{
+					Source:      consts.DockerProtocol + "registry.redhat.io/ubi8/ubi:latest",
+					Destination: consts.DockerProtocol + "localhost:5000/cfe969/ubi8/ubi:latest",
+					Origin:      consts.DockerProtocol + "registry.redhat.io/ubi8/ubi:latest",
+				},
+			}
+			err = ma.BuildArchive(context.Background(), v2alpha1.CollectorSchema{AllImages: images}, nil, updateHistory)
+			if err != nil {
+				t.Fatal(err)
+			}
+			assertContents(t, filepath.Join(testFolder, "mirror_000001.tar"), expectedTarContents)
+			assert.Equal(t, updateHistory, hist.appended, "history updated")
+		})
+	}
+}
+
+type recordingHistory struct {
+	mockHistory
+	appended bool
+}
+
+func (h *recordingHistory) Append(blobs sets.Set[string]) (sets.Set[string], error) {
+	h.appended = true
+	return h.mockHistory.Append(blobs)
 }
 
 func TestArchive_CacheDirError(t *testing.T) {
@@ -133,7 +172,7 @@ func TestArchive_CacheDirError(t *testing.T) {
 	ma.cacheDir = "none"
 	ma.workingDir = consts.TestFolder + "working-dir-fake"
 
-	err = ma.BuildArchive(context.Background(), v2alpha1.CollectorSchema{AllImages: images}, nil)
+	err = ma.BuildArchive(context.Background(), v2alpha1.CollectorSchema{AllImages: images}, nil, true)
 	if err == nil {
 		t.Fatal("should fail")
 	}
@@ -158,7 +197,7 @@ func TestArchive_WorkingDirError(t *testing.T) {
 	ma.cacheDir = consts.TestFolder + "cache-fake"
 	ma.workingDir = "none"
 
-	err = ma.BuildArchive(context.Background(), v2alpha1.CollectorSchema{AllImages: images}, nil)
+	err = ma.BuildArchive(context.Background(), v2alpha1.CollectorSchema{AllImages: images}, nil, true)
 	if err == nil {
 		t.Fatal("should fail")
 	}
@@ -182,7 +221,7 @@ func TestArchive_FileError(t *testing.T) {
 	// force error for addFile
 	ma.iscPath = "none"
 
-	err = ma.BuildArchive(context.Background(), v2alpha1.CollectorSchema{AllImages: images}, nil)
+	err = ma.BuildArchive(context.Background(), v2alpha1.CollectorSchema{AllImages: images}, nil, true)
 	if err == nil {
 		t.Fatal("should fail")
 	}
