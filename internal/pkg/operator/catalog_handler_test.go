@@ -515,7 +515,7 @@ func TestFilterCatalog(t *testing.T) {
 				Full: true,
 			},
 			expectedBundles: []string{},
-			expectedError:   errors.New("failed to filter catalog: Full: true cannot be mixed with versionRange"),
+			expectedError:   errors.New("failed to filter catalog: full: true cannot be mixed with versionRange"),
 		},
 		{
 			caseName: "package not found - logs warning - should pass",

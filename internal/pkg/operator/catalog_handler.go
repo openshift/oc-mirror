@@ -12,10 +12,10 @@ import (
 
 	"github.com/operator-framework/operator-registry/alpha/declcfg"
 	"github.com/otiai10/copy"
-	filter "github.com/sherine-k/catalog-filter/pkg/filter/mirror-config/v1alpha1"
 	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/openshift/oc-mirror/v2/internal/pkg/api/v2alpha1"
+	filter "github.com/openshift/oc-mirror/v2/internal/pkg/catalog-filter/pkg/filter/mirror-config/v1alpha1"
 	"github.com/openshift/oc-mirror/v2/internal/pkg/consts"
 	"github.com/openshift/oc-mirror/v2/internal/pkg/folder"
 	"github.com/openshift/oc-mirror/v2/internal/pkg/image"
