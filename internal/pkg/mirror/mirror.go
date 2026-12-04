@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/distribution/reference"
+	"github.com/docker/distribution/registry/api/errcode"
 	"go.podman.io/common/pkg/retry"
 	"go.podman.io/image/v5/copy"
 	"go.podman.io/image/v5/docker"
@@ -219,6 +220,12 @@ func (o *Mirror) copy(ctx context.Context, src, dest string, opts *CopyOptions) 
 	}, retryOptionsFrom(opts))
 }
 
+// maxUnauthorizedRetries bounds blob-upload 401s on the default path.
+// A rejected username/password is not included: repeating it does not help.
+// The count is per image. --retry-times still supplies MaxRetry for every
+// other retryable error, and an explicit setting is handled separately.
+const maxUnauthorizedRetries = 2
+
 // retryOptionsFrom returns a copy of the caller's retry options with oc-mirror's
 // error classification installed. The copy matters: opts.RetryOpts is shared
 // across all images and must not be mutated.
@@ -227,8 +234,36 @@ func retryOptionsFrom(opts *CopyOptions) *retry.Options {
 	if opts.RetryOpts != nil {
 		ro = *opts.RetryOpts
 	}
-	ro.IsErrorRetryable = IsErrorRetryable
+	// The counter lives in this closure because retryOptionsFrom is called
+	// once per image. A counter inside IsErrorRetryable would be shared.
+	unauthorizedRetries := 0
+	ro.IsErrorRetryable = func(err error) bool {
+		if isCredentialRejection(err) {
+			return false
+		}
+		if isRegistryUnauthorized(err) {
+			if unauthorizedRetries >= maxUnauthorizedRetries {
+				return false
+			}
+			unauthorizedRetries++
+			return true
+		}
+		return IsErrorRetryable(err)
+	}
 	return &ro
+}
+
+func isCredentialRejection(err error) bool {
+	var creds docker.ErrUnauthorizedForCredentials
+	return errors.As(err, &creds)
+}
+
+func isRegistryUnauthorized(err error) bool {
+	var ec errcode.ErrorCoder
+	if !errors.As(err, &ec) {
+		return false
+	}
+	return ec.ErrorCode() == errcode.ErrorCodeUnauthorized
 }
 
 // IsErrorRetryable is a custom implementation that extends
