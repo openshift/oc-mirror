@@ -87,6 +87,9 @@ func (o *LocalStorageCollector) HelmImageCollector(ctx context.Context) (v2alpha
 
 	switch {
 	case lsc.Opts.IsMirrorToDisk() || lsc.Opts.IsMirrorToMirror():
+		if err := lsc.prepareM2DCollection(); err != nil {
+			return v2alpha1.CollectorSchema{}, err
+		}
 		defer lsc.cleanup()
 		allImages, platformFilters, errs = lsc.collectHelmImagesM2D()
 	case lsc.Opts.IsDiskToMirror():
@@ -98,6 +101,28 @@ func (o *LocalStorageCollector) HelmImageCollector(ctx context.Context) (v2alpha
 		cs.PlatformFilters = platformFilters
 	}
 	return cs, errors.Join(errs...)
+}
+
+// prepareM2DCollection initializes the state needed for mirror-to-disk and
+// mirror-to-mirror Helm collection. A temporary repository file is only needed
+// when remote Helm repositories are configured, and the default chart
+// downloader must be built after that file is set so it captures the actual
+// RepositoryConfig. Initialization errors are returned as collection errors,
+// keeping helm.New a conventional constructor.
+func (lsc *LocalStorageCollector) prepareM2DCollection() error {
+	if len(lsc.Config.Mirror.Helm.Repositories) > 0 {
+		cleanup, file, err := createTempFile(filepath.Join(lsc.Opts.Global.WorkingDir, helmDir))
+		if err != nil {
+			cleanup()
+			return err
+		}
+		lsc.Helm.settings.RepositoryConfig = file
+		lsc.cleanup = cleanup
+	}
+	if lsc.Downloaders.chartDownloader == nil {
+		lsc.Downloaders.chartDownloader = GetDefaultChartDownloader()
+	}
+	return nil
 }
 
 func (lsc *LocalStorageCollector) collectHelmImagesM2D() ([]v2alpha1.CopyImageSchema, map[string][]v2alpha1.InstancePlatformFilter, []error) { //nolint:cyclop
@@ -230,11 +255,21 @@ func resolveChartsForRepo(repo v2alpha1.Repository) ([]v2alpha1.Chart, error) {
 
 func createTempFile(dir string) (func(), string, error) {
 	file, err := os.CreateTemp(dir, "repo.*")
-	return func() {
-		if err := os.Remove(file.Name()); err != nil {
+	if err != nil {
+		return func() {}, "", fmt.Errorf("create temporary Helm repository file: %w", err)
+	}
+
+	name := file.Name()
+	cleanup := func() {
+		if err := os.Remove(name); err != nil {
 			lsc.Log.Error("%s", err.Error())
 		}
-	}, file.Name(), err
+	}
+	if err := file.Close(); err != nil {
+		return cleanup, name, fmt.Errorf("close temporary Helm repository file %q: %w", name, err)
+	}
+
+	return cleanup, name, nil
 }
 
 func (cdw *ChartDownloaderWrapper) DownloadTo(ref, version, dest string) (string, any, error) {
