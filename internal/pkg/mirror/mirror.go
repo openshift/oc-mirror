@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 
 	"github.com/distribution/reference"
@@ -349,24 +350,53 @@ func isPermanentErrorCode(code errcode.ErrorCode) bool {
 //     delete error for a missing manifest (HTTP 404).
 //   - "Deleting images not implemented": the transport does not support
 //     deletion at all.
-//   - "error parsing HTTP 404 response body" / "StatusCode: 404": a 404 whose
-//     body could not be parsed as an errcode payload. The unexported
-//     *docker.unexpectedHTTPResponseError shape is only visible through its
-//     message and the "StatusCode: %d" rewrap, so the chain is walked.
+//   - c/image's messages for 4xx responses whose body could not be parsed as
+//     an errcode payload: the "StatusCode: %d, %q" rewrap produced by
+//     registryHTTPResponseToError and the "error parsing HTTP %d response
+//     body" message of the unexported *docker.unexpectedHTTPResponseError it
+//     wraps. Reverse proxies and WAFs return such bodies for 403 and other
+//     denials. The embedded status gets the same rule as parsed statuses, so
+//     401, 408, 429 and 5xx stay retryable.
 func isPermanentMessage(err error) bool {
 	for err != nil {
 		msg := err.Error()
 		switch {
 		case strings.Contains(msg, "no instances found for platform"),
 			strings.Contains(msg, "Image may not exist or is not stored with a v2 Schema"),
-			strings.Contains(msg, "Deleting images not implemented"),
-			strings.Contains(msg, "error parsing HTTP 404 response body"),
-			strings.Contains(msg, "StatusCode: 404,"):
+			strings.Contains(msg, "Deleting images not implemented"):
+			return true
+		}
+		if status, ok := messageHTTPStatus(msg); ok && isPermanentClientStatus(status) {
 			return true
 		}
 		err = errors.Unwrap(err)
 	}
 	return false
+}
+
+// messageHTTPStatus extracts the HTTP status embedded in c/image's messages
+// for responses whose body could not be parsed as an errcode payload: the
+// "StatusCode: %d, %q" rewrap produced by registryHTTPResponseToError and the
+// "error parsing HTTP %d response body" message of the unexported
+// *docker.unexpectedHTTPResponseError it wraps. The second result reports
+// whether the message carries a status at all.
+func messageHTTPStatus(msg string) (statusCode int, ok bool) {
+	if rest, found := strings.CutPrefix(msg, "StatusCode: "); found {
+		if digits, _, found := strings.Cut(rest, ","); found {
+			if status, err := strconv.Atoi(digits); err == nil {
+				return status, true
+			}
+		}
+		return 0, false
+	}
+	if rest, found := strings.CutPrefix(msg, "error parsing HTTP "); found {
+		if digits, _, found := strings.Cut(rest, " response body"); found {
+			if status, err := strconv.Atoi(digits); err == nil {
+				return status, true
+			}
+		}
+	}
+	return 0, false
 }
 
 // check exists - checks if image exists

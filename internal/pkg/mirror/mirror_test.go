@@ -616,6 +616,32 @@ func TestIsErrorRetryable(t *testing.T) {
 			retryable: false,
 		},
 		{
+			// An unparsed 403, as returned by reverse proxies and WAFs in
+			// front of a registry (HTML/plain-text body). The status is only
+			// recoverable from the "StatusCode: %d, %q" rewrap.
+			name: "unparsed HTTP 403 response body is not retryable",
+			err: fmt.Errorf("writing blob: initiating layer upload in registry: %w",
+				fmt.Errorf("StatusCode: %d, %q%.0w", http.StatusForbidden, "<html>403 Forbidden</html>",
+					errors.New("error parsing HTTP 403 response body: invalid character '<' looking for beginning of value: \"<html>403 Forbidden</html>\""))),
+			retryable: false,
+		},
+		{
+			// The raw unparsed-body shape without the rewrap must be matched
+			// as well, via its own message.
+			name:      "raw unparsed HTTP 403 response body is not retryable",
+			err:       errors.New("error parsing HTTP 403 response body: invalid character '<' looking for beginning of value: \"<html>403 Forbidden</html>\""),
+			retryable: false,
+		},
+		{
+			// An unparsed 401 stays retryable, consistent with the parsed
+			// 401 treatment (#1679): transient authorization blips.
+			name: "unparsed HTTP 401 response body is retryable",
+			err: fmt.Errorf("writing blob: initiating layer upload in registry: %w",
+				fmt.Errorf("StatusCode: %d, %q%.0w", http.StatusUnauthorized, "unauthorized",
+					errors.New("error parsing HTTP 401 response body: invalid character 'u' looking for beginning of value: \"unauthorized\""))),
+			retryable: true,
+		},
+		{
 			// Wrapped control-flow errors must stay permanent.
 			name:      "wrapped context canceled is not retryable",
 			err:       fmt.Errorf("Get %q: %w", "https://registry.example/v2/", context.Canceled),
