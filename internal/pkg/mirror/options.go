@@ -64,11 +64,16 @@ type GlobalOptions struct {
 }
 
 type CopyOptions struct {
-	Global                   *GlobalOptions
-	DeprecatedTLSVerify      *DeprecatedTLSVerifyOption
-	SrcImage                 *imageOptions
-	DestImage                *imageDestOptions
-	RetryOpts                *retry.Options
+	Global              *GlobalOptions
+	DeprecatedTLSVerify *DeprecatedTLSVerifyOption
+	SrcImage            *imageOptions
+	DestImage           *imageDestOptions
+	RetryOpts           *retry.Options
+	// RetryAllErrors is set when --retry-times is passed on the command line.
+	// That integer replaces the default budget of 5 and, because the flag was
+	// set explicitly, also replaces the error classifier. context.Canceled
+	// is still not retried.
+	RetryAllErrors           bool
 	AdditionalTags           []string  // For docker-archive: destinations, in addition to the name:tag specified as destination, also add these
 	RemoveSignatures         bool      // Do not copy signatures from the source image
 	RemoveOciArtifacts       string    // Empty disables removal; "all" excludes supported artifact children before copying
@@ -275,7 +280,7 @@ func ImageSrcFlags(global *GlobalOptions, shared *SharedImageOptions, deprecated
 func RetryFlags() (pflag.FlagSet, *retry.Options) {
 	opts := retry.Options{}
 	fs := pflag.FlagSet{}
-	fs.IntVar(&opts.MaxRetry, "retry-times", 5, "the number of times to possibly retry")
+	fs.IntVar(&opts.MaxRetry, "retry-times", 5, "number of times to retry an image copy. When set explicitly, every error is retried except context.Canceled. When omitted, the default of 5 keeps the built-in classification of which errors are retryable")
 	fs.DurationVar(&opts.Delay, "retry-delay", 0, "delay between 2 retries (default 0 uses exponential backoff, set value uses constant delay)")
 	return fs, &opts
 }
