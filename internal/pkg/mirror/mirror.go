@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/distribution/reference"
 	"go.podman.io/common/pkg/retry"
@@ -202,7 +203,12 @@ func (o *Mirror) copy(ctx context.Context, src, dest string, opts *CopyOptions) 
 
 	//nolint:wrapcheck // context will be added by the calling function
 	return retry.IfNecessary(ctx, func() error {
-		manifestBytes, err := o.mc.CopyImage(ctx, policyContext, destRef, srcRef, co)
+		// A fresh timeout per attempt. The batch worker used to create the
+		// timeout once, so a DeadlineExceeded left every retry on an already
+		// expired context and none of them ran.
+		copyCtx, cancel := contextForAttempt(ctx, opts.AttemptTimeout)
+		defer cancel()
+		manifestBytes, err := o.mc.CopyImage(copyCtx, policyContext, destRef, srcRef, co)
 		if err != nil {
 			return err
 		}
@@ -217,6 +223,15 @@ func (o *Mirror) copy(ctx context.Context, src, dest string, opts *CopyOptions) 
 		}
 		return nil
 	}, retryOptionsFrom(opts))
+}
+
+// contextForAttempt bounds one copy attempt. A non-positive timeout keeps the
+// parent context, whose cancellation still aborts the attempt.
+func contextForAttempt(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
+	if timeout <= 0 {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, timeout)
 }
 
 // retryOptionsFrom returns a copy of the caller's retry options with oc-mirror's
