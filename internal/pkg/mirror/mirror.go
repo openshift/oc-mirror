@@ -200,8 +200,7 @@ func (o *Mirror) copy(ctx context.Context, src, dest string, opts *CopyOptions) 
 		}
 	}
 
-	//nolint:wrapcheck // context will be added by the calling function
-	return retry.IfNecessary(ctx, func() error {
+	copyImage := func() error {
 		manifestBytes, err := o.mc.CopyImage(ctx, policyContext, destRef, srcRef, co)
 		if err != nil {
 			return err
@@ -216,6 +215,18 @@ func (o *Mirror) copy(ctx context.Context, src, dest string, opts *CopyOptions) 
 			}
 		}
 		return nil
+	}
+
+	//nolint:wrapcheck // context will be added by the calling function
+	return retry.IfNecessary(ctx, func() error {
+		err := copyImage()
+		if err == nil || co.RemoveSignatures {
+			return err
+		}
+		// Repair runs inside this attempt. The expired-tag error is errcode
+		// UNKNOWN, which containers/common retries, so without this the copy
+		// burns the image timeout re-reading a tag that will not come back.
+		return repairExpiredSigstoreTag(o, ctx, src, dest, sourceCtx, destinationCtx, opts, copyImage, err)
 	}, retryOptionsFrom(opts))
 }
 
@@ -243,6 +254,10 @@ func IsErrorRetryable(err error) bool {
 	case errors.Is(err, context.DeadlineExceeded):
 		return true
 	case errors.Is(err, context.Canceled):
+		return false
+	case errors.Is(err, errExpiredSignature), isExpiredSigstoreTagError(err):
+		// Repaired inside the copy attempt. Retrying the raw registry error
+		// only re-reads the same dead tag until the image timeout.
 		return false
 	case errors.Is(err, docker.ErrTooManyRequests):
 		// Bare 429 sentinel from httpResponseToError; retryable by neither this
