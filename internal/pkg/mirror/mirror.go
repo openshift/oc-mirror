@@ -244,6 +244,12 @@ func IsErrorRetryable(err error) bool {
 		return true
 	case errors.Is(err, context.Canceled):
 		return false
+	case errors.Is(err, io.ErrUnexpectedEOF):
+		// A truncated network stream is reported as io.ErrUnexpectedEOF.
+		// containers/image tries to reconnect the blob body, but when that
+		// reconnect also fails the error reaches us. Retrying the whole image
+		// copy uses the normal budget: 5 by default, or --retry-times when set.
+		return true
 	case errors.Is(err, docker.ErrTooManyRequests):
 		// Bare 429 sentinel from httpResponseToError; retryable by neither this
 		// switch nor go.podman.io/common.
