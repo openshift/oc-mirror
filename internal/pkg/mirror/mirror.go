@@ -2,14 +2,19 @@ package mirror
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 
 	"github.com/distribution/reference"
+	"github.com/docker/distribution/registry/api/errcode"
+	errcodev2 "github.com/docker/distribution/registry/api/v2"
 	"go.podman.io/common/pkg/retry"
 	"go.podman.io/image/v5/copy"
 	"go.podman.io/image/v5/docker"
@@ -231,40 +236,198 @@ func retryOptionsFrom(opts *CopyOptions) *retry.Options {
 	return &ro
 }
 
-// IsErrorRetryable is a custom implementation that extends
-// `go.podman.io/common/pkg/retry.IsErrorRetryable`. The name intentionally mirrors
-// the imported upstream function that the `default` branch delegates to; the
-// package qualifier keeps the two distinct, so there is no conflict.
+// IsErrorRetryable reports whether err is worth retrying.
+//
+// It inverts the classification used by `go.podman.io/common/pkg/retry.IsErrorRetryable`:
+// instead of only retrying errors that are known to be transient, oc-mirror retries
+// every error except the few that are known to be permanent. The upstream allowlist
+// keeps getting bypassed by transient failure modes observed in the field (unexpected
+// EOF #1672, HTTP 500 #1673, deadline exceeded #1674, blob-upload 401 #1679, DNS
+// failures #1681), each requiring another switch case or another upstream bump;
+// transient failures come in more shapes than any allowlist can enumerate, while
+// permanent failures come in only a few well-known shapes.
+//
+// A misclassified error is still bounded by --retry-times, so the cost of a wrong
+// guess is a few delayed attempts, never a wrong result.
+//
+// The name intentionally mirrors the imported upstream function; the package
+// qualifier keeps the two distinct, so there is no conflict.
 func IsErrorRetryable(err error) bool {
-	var httpError docker.UnexpectedHTTPStatusError
+	var (
+		httpError            docker.UnexpectedHTTPStatusError
+		authError            docker.ErrUnauthorizedForCredentials
+		errCoder             errcode.ErrorCoder
+		certVerifyError      *tls.CertificateVerificationError
+		manifestTypeRejected types.ManifestTypeRejectedError
+		policyRejected       signature.PolicyRequirementError
+	)
 	switch {
 	case err == nil:
 		return false
-	case errors.Is(err, context.DeadlineExceeded):
-		return true
 	case errors.Is(err, context.Canceled):
+		// The run was interrupted; retrying would only fight the cancellation.
+		// The retry loop itself also returns as soon as the context is done.
 		return false
-	case errors.Is(err, docker.ErrTooManyRequests):
-		// Bare 429 sentinel from httpResponseToError; retryable by neither this
-		// switch nor go.podman.io/common.
-		return true
-	case errors.As(err, &httpError):
-		// 429: registries under sustained load (notably AWS ECR) rate-limit rather than
-		// returning 5xx. Upstream only retries this shape when it parses as errcode.Error.
-		if httpError.StatusCode == http.StatusTooManyRequests {
-			return true
-		}
-		// Retry on 500-504 server errors, they appear to be quite common in the field
-		// We duplicate this here because older versions of oc-mirror cannot bump containers/common given Golang version restrictions
-		if httpError.StatusCode >= http.StatusInternalServerError &&
-			httpError.StatusCode <= http.StatusGatewayTimeout {
-			return true
-		}
+	case errors.As(err, &authError):
+		// The token endpoint rejected the credentials themselves
+		// ("unable to retrieve auth token: invalid username/password", #1677).
+		// Resending identical credentials cannot change that answer.
+		return false
+	case errors.As(err, &certVerifyError):
+		// Certificate verification failures (unknown CA, self-signed
+		// certificate, hostname mismatch) are deterministic misconfiguration:
+		// retrying cannot fix them, and burning the retry budget on every
+		// image of a large imageset only delays the inevitable error.
+		return false
+	case errors.As(err, &manifestTypeRejected):
+		// The destination registry rejected the manifest itself. The type
+		// deliberately has no Unwrap, so the registry's underlying error code
+		// is not visible here, but the rejection is deterministic all the
+		// same: a retry resubmits the same manifest with the same conversion
+		// options, and c/image has already performed the manifest-type
+		// conversion it can do internally.
+		return false
+	case errors.As(err, &policyRejected):
+		// The trust policy (--secure-policy) rejected the image or its
+		// signatures. Deterministic configuration: every retry would evaluate
+		// the same policy against the same image and reject it identically.
+		return false
+	case errors.As(err, &errCoder) && isPermanentErrorCode(errCoder.ErrorCode()):
+		// Registry API errors carry the HTTP status of their code, so the
+		// same status rule applies: DENIED (403), UNSUPPORTED (405) or
+		// MANIFEST_UNKNOWN/NAME_UNKNOWN (404) are permanent, while
+		// UNAUTHORIZED (401, transient blob-upload 401s, #1679),
+		// TOOMANYREQUESTS (429) and UNKNOWN (500) are retried.
+		//
+		// ErrorCoder matches both shapes c/image surfaces: full
+		// errcode.Error structs (registry supplied a custom message) and
+		// bare errcode.ErrorCode values. errcode.Errors.UnmarshalJSON
+		// collapses an error to the bare code whenever the registry echoes
+		// the code's default message, which is the common case, so matching
+		// only the struct shape (as the previous upstream classifier and
+		// errcode's own JSON marshaling suggest) misses most real errors.
+		return false
+	case errors.As(err, &httpError) && isPermanentClientStatus(httpError.StatusCode):
+		// Definitive 4xx client errors (400, 403, 404, 405, ...) are the
+		// server refusing the request, not a transient condition. Registries
+		// report most 4xx as errcode values (handled above); this shape comes
+		// from unparsed statuses such as external blob fetches.
+		return false
+	case errors.Is(err, fs.ErrNotExist):
+		// A missing file or directory (dir:/oci: layouts, archives) is permanent.
+		return false
+	case isPermanentMessage(err):
+		// Permanent conditions reported as plain errors rather than typed
+		// values; see isPermanentMessage.
 		return false
 	default:
-		// Delegate the remaining checks to containers/common
-		return retry.IsErrorRetryable(err)
+		// Everything else is retried: 5xx server errors, rate limiting (429),
+		// transient 401/408, unexpected EOF, TLS alerts, idle-connection
+		// resets, DNS failures, and exhausted deadlines.
+		return true
 	}
+}
+
+// isPermanentClientStatus reports whether an HTTP 4xx status is a definitive
+// client error that retrying cannot fix. 401, 408 and 429 are excluded because
+// registries return them transiently (Quay blob-upload authorization blips
+// #1679, request timeouts, rate limiting).
+func isPermanentClientStatus(statusCode int) bool {
+	switch statusCode {
+	case http.StatusUnauthorized, http.StatusRequestTimeout, http.StatusTooManyRequests:
+		return false
+	}
+	return statusCode >= http.StatusBadRequest && statusCode < http.StatusInternalServerError
+}
+
+// isPermanentErrorCode applies the HTTP status rule of isPermanentClientStatus
+// to a registry errcode. The blob-upload codes are excepted: a failed upload
+// can succeed when the whole copy is retried with a fresh upload session and a
+// re-read of the source (Quay expires upload sessions and reports
+// BLOB_UPLOAD_INVALID, registries with eventual consistency report unknown
+// blobs and uploads while a just-pushed object becomes visible, and a digest
+// or size mismatch can come from a source stream corrupted in transit). They
+// were retryable under the previous upstream classifier as well.
+func isPermanentErrorCode(code errcode.ErrorCode) bool {
+	switch code {
+	case errcodev2.ErrorCodeBlobUnknown, errcodev2.ErrorCodeBlobUploadUnknown, errcodev2.ErrorCodeManifestBlobUnknown,
+		errcodev2.ErrorCodeBlobUploadInvalid, errcodev2.ErrorCodeDigestInvalid, errcodev2.ErrorCodeSizeInvalid:
+		return false
+	}
+	return isPermanentClientStatus(code.Descriptor().HTTPStatusCode)
+}
+
+// isPermanentMessage matches permanent conditions that the libraries involved
+// report as plain errors instead of typed or sentinel values. They are matched
+// by (stable) message because their types are unexported or plain fmt.Errorf:
+//
+//   - "no instances found for platform": the source manifest list lacks a
+//     requested OS/arch. Deterministic, and oc-mirror's operand fallback in
+//     internal/pkg/batch detects it by the same message to strip the platform
+//     and recopy; an identical retry cannot add the missing platform.
+//   - "Image may not exist or is not stored with a v2 Schema": c/image's
+//     delete error for a missing manifest (HTTP 404).
+//   - "Deleting images not implemented": the transport does not support
+//     deletion at all.
+//   - "http: server gave HTTP response to HTTPS client": an HTTPS request was
+//     made to a plain-HTTP registry, i.e. --src-tls-verify=false (or the dest
+//     variant) is missing. Deterministic; matched by message because some
+//     c/image layers drop http.ErrSchemeMismatch from the error chain.
+//   - c/image's messages for 4xx responses whose body could not be parsed as
+//     an errcode payload: the "StatusCode: %d, %q" rewrap produced by
+//     registryHTTPResponseToError and the "error parsing HTTP %d response
+//     body" message of the unexported *docker.unexpectedHTTPResponseError it
+//     wraps. Reverse proxies and WAFs return such bodies for 403 and other
+//     denials. The embedded status gets the same rule as parsed statuses, so
+//     401, 408, 429 and 5xx stay retryable.
+func isPermanentMessage(err error) bool {
+	for err != nil {
+		msg := err.Error()
+		switch {
+		case strings.Contains(msg, "no instances found for platform"),
+			strings.Contains(msg, "Image may not exist or is not stored with a v2 Schema"),
+			strings.Contains(msg, "Deleting images not implemented"),
+			strings.Contains(msg, "http: server gave HTTP response to HTTPS client"):
+			return true
+		}
+		if status, ok := messageHTTPStatus(msg); ok && isPermanentClientStatus(status) {
+			return true
+		}
+		err = errors.Unwrap(err)
+	}
+	return false
+}
+
+// messageHTTPStatus extracts an HTTP status embedded in c/image's messages for
+// responses whose body could not be parsed as an errcode payload: the
+// "StatusCode: %d, %q" rewrap produced by registryHTTPResponseToError and the
+// "error parsing HTTP %d response body" message of the unexported
+// *docker.unexpectedHTTPResponseError it wraps. The markers are searched
+// anywhere in the message, not only as a prefix: c/image's blob reader embeds
+// the registry error of a failed reconnect with %v (no error chain), e.g.
+// "unexpected EOF (after reconnecting, fetching blob: StatusCode: 404, ...)".
+// The second result reports whether the message carries a status at all.
+func messageHTTPStatus(msg string) (statusCode int, ok bool) {
+	for _, marker := range []string{"StatusCode: ", "error parsing HTTP "} {
+		rest := msg
+		for {
+			i := strings.Index(rest, marker)
+			if i < 0 {
+				break
+			}
+			rest = rest[i+len(marker):]
+			end := 0
+			for end < len(rest) && rest[end] >= '0' && rest[end] <= '9' {
+				end++
+			}
+			if end > 0 {
+				if status, err := strconv.Atoi(rest[:end]); err == nil && status >= 100 && status <= 599 {
+					return status, true
+				}
+			}
+		}
+	}
+	return 0, false
 }
 
 // check exists - checks if image exists

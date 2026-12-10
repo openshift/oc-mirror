@@ -2,7 +2,13 @@ package mirror
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"errors"
 	"fmt"
+	"io"
+	"io/fs"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -330,6 +336,13 @@ func TestIsErrorRetryable(t *testing.T) {
 			retryable: false,
 		},
 		{
+			// The inversion itself: an error nobody has catalogued yet is
+			// retried instead of silently bypassing --retry-times.
+			name:      "unknown error is retryable",
+			err:       errors.New("some never-seen-before transient failure"),
+			retryable: true,
+		},
+		{
 			name:      "429 too many requests is retryable",
 			err:       tooManyRequests,
 			retryable: true,
@@ -337,6 +350,20 @@ func TestIsErrorRetryable(t *testing.T) {
 		{
 			name:      "wrapped 429 too many requests is retryable",
 			err:       fmt.Errorf("wrapped: %w", tooManyRequests),
+			retryable: true,
+		},
+		{
+			name:      "408 request timeout is retryable",
+			err:       docker.UnexpectedHTTPStatusError{StatusCode: http.StatusRequestTimeout},
+			retryable: true,
+		},
+		{
+			// #1679: registries (notably Quay) return 401 transiently on blob
+			// uploads (authorization readiness, permission propagation). Bad
+			// credentials are excluded separately via
+			// docker.ErrUnauthorizedForCredentials.
+			name:      "401 unauthorized is retryable",
+			err:       docker.UnexpectedHTTPStatusError{StatusCode: http.StatusUnauthorized},
 			retryable: true,
 		},
 		{
@@ -355,23 +382,26 @@ func TestIsErrorRetryable(t *testing.T) {
 			retryable: true,
 		},
 		{
+			// All 5xx are treated alike: they are server-side conditions, and
+			// enumerating "which 5xx are transient" is the allowlist game this
+			// classifier no longer plays.
+			name:      "505 http version not supported is retryable",
+			err:       docker.UnexpectedHTTPStatusError{StatusCode: http.StatusHTTPVersionNotSupported},
+			retryable: true,
+		},
+		{
 			name:      "400 bad request is not retryable",
 			err:       docker.UnexpectedHTTPStatusError{StatusCode: http.StatusBadRequest},
 			retryable: false,
 		},
 		{
-			name:      "401 unauthorized is not retryable",
-			err:       docker.UnexpectedHTTPStatusError{StatusCode: http.StatusUnauthorized},
+			name:      "403 forbidden is not retryable",
+			err:       docker.UnexpectedHTTPStatusError{StatusCode: http.StatusForbidden},
 			retryable: false,
 		},
 		{
 			name:      "404 not found is not retryable",
 			err:       docker.UnexpectedHTTPStatusError{StatusCode: http.StatusNotFound},
-			retryable: false,
-		},
-		{
-			name:      "505 http version not supported is not retryable",
-			err:       docker.UnexpectedHTTPStatusError{StatusCode: http.StatusHTTPVersionNotSupported},
 			retryable: false,
 		},
 		{
@@ -395,15 +425,285 @@ func TestIsErrorRetryable(t *testing.T) {
 			retryable: true,
 		},
 		{
-			// Delegated to go.podman.io/common, which retries every errcode
-			// except unauthorized/denied/nameunknown/manifestunknown.
+			// #1672 / PR #1454: dropped CDN connections surface as
+			// io.ErrUnexpectedEOF from the blob reader.
+			name:      "io.ErrUnexpectedEOF is retryable",
+			err:       fmt.Errorf("reading blob: %w", io.ErrUnexpectedEOF),
+			retryable: true,
+		},
+		{
+			// OCPBUGS-100297 / PR #1556: registries drop idle upload
+			// connections; net/http reports it via this unexported sentinel.
+			name:      "server closed idle connection is retryable",
+			err:       errors.New("http: server closed idle connection"),
+			retryable: true,
+		},
+		{
+			name: "wrapped server closed idle connection is retryable",
+			err: fmt.Errorf("writing blob: Patch %q: %w",
+				"https://registry.example/v2/repo/blobs/uploads/abc",
+				errors.New("http: server closed idle connection")),
+			retryable: true,
+		},
+		{
+			// #1681: transient DNS failures (SERVFAIL, timeouts, NXDOMAIN).
+			name: "DNS server misbehaving is retryable",
+			err: fmt.Errorf("pinging container registry: Get %q: %w",
+				"https://registry.redhat.io/v2/",
+				&url.Error{Op: "Get", URL: "https://registry.redhat.io/v2/", Err: &net.OpError{
+					Op:  "dial",
+					Net: "tcp",
+					Err: &net.DNSError{Err: "server misbehaving", Name: "registry.redhat.io", Server: "192.168.125.21:53"},
+				}}),
+			retryable: true,
+		},
+		{
+			// PR #1454: crypto/tls reports a TLS alert on a plain (non-QUIC)
+			// connection as a *net.OpError{Op: "remote error"/"local error"}
+			// wrapping the unexported tls.alert type, not as an exported
+			// tls.AlertError.
+			name:      "a TLS alert is retryable",
+			err:       fmt.Errorf("read: %w", &net.OpError{Op: "remote error", Err: errors.New("tls: internal error")}),
+			retryable: true,
+		},
+		{
+			// Proxy connections may wrap the TLS alert in another net.OpError
+			// with a different Op (e.g., "proxyconnect").
+			name: "a nested TLS alert is retryable",
+			err: fmt.Errorf("proxy: %w", &net.OpError{Op: "proxyconnect",
+				Err: &net.OpError{Op: "remote error", Err: errors.New("tls: internal error")}}),
+			retryable: true,
+		},
+		{
+			// #1677: the token endpoint rejected the credentials themselves.
+			// Re-sending the same credentials cannot change the answer.
+			name: "invalid registry credentials are not retryable",
+			err: fmt.Errorf("trying to reuse blob: %w", docker.ErrUnauthorizedForCredentials{
+				Err: errcode.Error{Code: errcode.ErrorCodeUnauthorized, Message: "Username not found"},
+			}),
+			retryable: false,
+		},
+		{
+			// #1679: the token was obtained, but the blob-upload endpoint
+			// returned a transient 401 errcode.
+			name: "blob-upload errcode UNAUTHORIZED is retryable",
+			err: fmt.Errorf("writing blob: initiating layer upload to /v2/repo/blobs/uploads/ in registry: %w",
+				errcode.Error{Code: errcode.ErrorCodeUnauthorized, Message: "access to the requested resource is not authorized"}),
+			retryable: true,
+		},
+		{
+			// Cert verification failures are deterministic misconfiguration;
+			// retrying would burn the budget on every image of a large set.
+			name:      "certificate verification failure is not retryable",
+			err:       fmt.Errorf("pinging container registry: %w", &tls.CertificateVerificationError{Err: x509.UnknownAuthorityError{}}),
+			retryable: false,
+		},
+		{
+			// A missing local file (dir:/oci: layouts, archives) is permanent.
+			name:      "fs.ErrNotExist is not retryable",
+			err:       fmt.Errorf("opening oci layout: %w", fs.ErrNotExist),
+			retryable: false,
+		},
+		{
 			name:      "errcode TOOMANYREQUESTS is retryable",
 			err:       errcode.Error{Code: errcode.ErrorCodeTooManyRequests, Message: "Rate exceeded"},
 			retryable: true,
 		},
 		{
+			// 403: valid token, operation not allowed (errcode DENIED).
+			// Upstream also refuses to retry it.
+			name:      "errcode DENIED is not retryable",
+			err:       errcode.Error{Code: errcode.ErrorCodeDenied, Message: "requested access to the resource is denied"},
+			retryable: false,
+		},
+		{
+			// 405: the registry does not support the operation.
+			name:      "errcode UNSUPPORTED is not retryable",
+			err:       errcode.Error{Code: errcode.ErrorCodeUnsupported, Message: "The operation is unsupported."},
+			retryable: false,
+		},
+		{
+			// 500: errcode UNKNOWN stays retryable, preserving the treatment
+			// of registry.redhat.io's "unknown: Not Found" responses.
+			name:      "errcode UNKNOWN is retryable",
+			err:       errcode.Error{Code: errcode.ErrorCodeUnknown, Message: "Not Found"},
+			retryable: true,
+		},
+		{
+			// Registries with eventual consistency (Quay) report unknown
+			// blobs transiently; these were retryable under the previous
+			// upstream classifier too.
+			name:      "errcode BLOB_UNKNOWN is retryable",
+			err:       errcode.Error{Code: errcodev2.ErrorCodeBlobUnknown},
+			retryable: true,
+		},
+		{
+			name:      "errcode MANIFEST_BLOB_UNKNOWN is retryable",
+			err:       errcode.Error{Code: errcodev2.ErrorCodeManifestBlobUnknown},
+			retryable: true,
+		},
+		{
+			// Upload failures that a fresh upload session can fix: Quay
+			// expires sessions mid-upload and reports BLOB_UPLOAD_INVALID, and
+			// a digest or size mismatch can come from a source stream that was
+			// corrupted in transit. The reviewer verified end to end that a
+			// transient BLOB_UPLOAD_INVALID succeeds on main via an upload
+			// restart and must stay retryable.
+			name:      "errcode BLOB_UPLOAD_INVALID is retryable",
+			err:       fmt.Errorf("writing blob: %w", errcode.Error{Code: errcodev2.ErrorCodeBlobUploadInvalid}),
+			retryable: true,
+		},
+		{
+			name:      "errcode DIGEST_INVALID is retryable",
+			err:       errcode.Error{Code: errcodev2.ErrorCodeDigestInvalid},
+			retryable: true,
+		},
+		{
+			name:      "errcode SIZE_INVALID is retryable",
+			err:       errcode.Error{Code: errcodev2.ErrorCodeSizeInvalid},
+			retryable: true,
+		},
+		{
+			// The trust policy rejection is deterministic configuration: every
+			// retry evaluates the same policy against the same image.
+			name:      "policy rejection is not retryable",
+			err:       fmt.Errorf("Source image rejected: %w", signature.PolicyRequirementError("Refusing to run an image without a signature or pull-spec")),
+			retryable: false,
+		},
+		{
+			// The destination rejected the manifest itself. The type
+			// deliberately has no Unwrap, so the registry's underlying
+			// MANIFEST_INVALID code is invisible; either way, a retry
+			// resubmits an identical manifest.
+			name:      "manifest type rejection is not retryable",
+			err:       fmt.Errorf("writing manifest: %w", types.ManifestTypeRejectedError{Err: errcode.Error{Code: errcodev2.ErrorCodeManifestInvalid, Message: "manifest invalid"}}),
+			retryable: false,
+		},
+		{
+			// HTTPS request to a plain-HTTP registry: --src-tls-verify=false
+			// (or the dest variant) is missing. Deterministic.
+			name: "scheme mismatch is not retryable",
+			err: fmt.Errorf("pinging container registry %s: %w", "localhost:5000",
+				&url.Error{Op: "Get", URL: "https://localhost:5000/v2/", Err: http.ErrSchemeMismatch}),
+			retryable: false,
+		},
+		{
+			// CodeRabbit PR review: the blob reader embeds the registry error
+			// of a failed reconnect with %v (no error chain), so the status
+			// must be recognized mid-message.
+			name: "reconnect 404 embedded in an unexpected EOF is not retryable",
+			err: fmt.Errorf("%w (after reconnecting, fetching blob: %v)",
+				io.ErrUnexpectedEOF, errors.New("StatusCode: 404, \"Not found\"")),
+			retryable: false,
+		},
+		{
 			name:      "errcode MANIFESTUNKNOWN is not retryable",
 			err:       errcode.Error{Code: errcodev2.ErrorCodeManifestUnknown},
+			retryable: false,
+		},
+		{
+			// errcode.Errors.UnmarshalJSON collapses an error to the bare
+			// errcode.ErrorCode whenever the registry echoes the code's
+			// default message, so this is the shape most registries actually
+			// produce for a missing manifest. Verified end to end against a
+			// registry returning {"code":"MANIFEST_UNKNOWN","message":"manifest unknown"}.
+			name:      "bare errcode MANIFESTUNKNOWN code is not retryable",
+			err:       fmt.Errorf("reading manifest latest in registry.example/repo: %w", errcodev2.ErrorCodeManifestUnknown),
+			retryable: false,
+		},
+		{
+			name:      "bare errcode DENIED code is not retryable",
+			err:       fmt.Errorf("writing blob: %w", errcode.ErrorCodeDenied),
+			retryable: false,
+		},
+		{
+			// The default-message form of a transient 401 (#1679) must stay
+			// retryable in the bare-code shape too.
+			name:      "bare errcode UNAUTHORIZED code is retryable",
+			err:       fmt.Errorf("writing blob: initiating layer upload: %w", errcode.ErrorCodeUnauthorized),
+			retryable: true,
+		},
+		{
+			name:      "errcode NAMEUNKNOWN is not retryable",
+			err:       errcode.Error{Code: errcodev2.ErrorCodeNameUnknown},
+			retryable: false,
+		},
+		{
+			// #1680: Quay TAG_EXPIRED reads back as a manifest-unknown shape
+			// on the destination .sig tag and fails fast rather than burning
+			// the retry budget; repairing the tag is a separate concern.
+			name:      "wrapped errcode MANIFESTUNKNOWN is not retryable",
+			err:       fmt.Errorf("writing signatures: %w", errcode.Error{Code: errcodev2.ErrorCodeManifestUnknown, Message: "Tag sha256-deadbeef.sig was deleted or has expired"}),
+			retryable: false,
+		},
+		{
+			// Deterministic: the source manifest list lacks the requested
+			// OS/arch. oc-mirror's operand fallback (internal/pkg/batch)
+			// detects the same message to strip the platform and recopy, so
+			// the copy itself must fail fast.
+			name:      "no instances found for platform is not retryable",
+			err:       fmt.Errorf("copying image 1/2 from manifest list: %w", errors.New("no instances found for platform linux/amd64")),
+			retryable: false,
+		},
+		{
+			// c/image's delete error for a missing manifest (HTTP 404),
+			// reported as a plain error.
+			name:      "delete of a missing image is not retryable",
+			err:       errors.New("Unable to delete quay.example/repo:tag. Image may not exist or is not stored with a v2 Schema in a v2 registry"),
+			retryable: false,
+		},
+		{
+			// Transports without deletion support cannot gain it by retrying.
+			name:      "deleting not implemented for transport is not retryable",
+			err:       errors.New("Deleting images not implemented for dir: images"),
+			retryable: false,
+		},
+		{
+			// A 404 whose body could not be parsed as an errcode payload:
+			// c/image rewraps its unexported *unexpectedHTTPResponseError as
+			// 'StatusCode: %d, %q' while keeping it in the chain, so the
+			// message of the wrapped cause must be matched too.
+			name: "unparsed HTTP 404 response body is not retryable",
+			err: fmt.Errorf("reading manifest in registry: %w",
+				fmt.Errorf("StatusCode: %d, %q%.0w", http.StatusNotFound, "Not found",
+					errors.New("error parsing HTTP 404 response body: invalid character 'N' looking for beginning of value: \"Not found\""))),
+			retryable: false,
+		},
+		{
+			// An unparsed 403, as returned by reverse proxies and WAFs in
+			// front of a registry (HTML/plain-text body). The status is only
+			// recoverable from the "StatusCode: %d, %q" rewrap.
+			name: "unparsed HTTP 403 response body is not retryable",
+			err: fmt.Errorf("writing blob: initiating layer upload in registry: %w",
+				fmt.Errorf("StatusCode: %d, %q%.0w", http.StatusForbidden, "<html>403 Forbidden</html>",
+					errors.New("error parsing HTTP 403 response body: invalid character '<' looking for beginning of value: \"<html>403 Forbidden</html>\""))),
+			retryable: false,
+		},
+		{
+			// The raw unparsed-body shape without the rewrap must be matched
+			// as well, via its own message.
+			name:      "raw unparsed HTTP 403 response body is not retryable",
+			err:       errors.New("error parsing HTTP 403 response body: invalid character '<' looking for beginning of value: \"<html>403 Forbidden</html>\""),
+			retryable: false,
+		},
+		{
+			// An unparsed 401 stays retryable, consistent with the parsed
+			// 401 treatment (#1679): transient authorization blips.
+			name: "unparsed HTTP 401 response body is retryable",
+			err: fmt.Errorf("writing blob: initiating layer upload in registry: %w",
+				fmt.Errorf("StatusCode: %d, %q%.0w", http.StatusUnauthorized, "unauthorized",
+					errors.New("error parsing HTTP 401 response body: invalid character 'u' looking for beginning of value: \"unauthorized\""))),
+			retryable: true,
+		},
+		{
+			// Wrapped control-flow errors must stay permanent.
+			name:      "wrapped context canceled is not retryable",
+			err:       fmt.Errorf("Get %q: %w", "https://registry.example/v2/", context.Canceled),
+			retryable: false,
+		},
+		{
+			name:      "wrapped 403 forbidden is not retryable",
+			err:       fmt.Errorf("Requesting bearer token: %w", docker.UnexpectedHTTPStatusError{StatusCode: http.StatusForbidden}),
 			retryable: false,
 		},
 	}
