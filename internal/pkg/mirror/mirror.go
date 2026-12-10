@@ -254,10 +254,12 @@ func retryOptionsFrom(opts *CopyOptions) *retry.Options {
 // qualifier keeps the two distinct, so there is no conflict.
 func IsErrorRetryable(err error) bool {
 	var (
-		httpError       docker.UnexpectedHTTPStatusError
-		authError       docker.ErrUnauthorizedForCredentials
-		errCoder        errcode.ErrorCoder
-		certVerifyError *tls.CertificateVerificationError
+		httpError            docker.UnexpectedHTTPStatusError
+		authError            docker.ErrUnauthorizedForCredentials
+		errCoder             errcode.ErrorCoder
+		certVerifyError      *tls.CertificateVerificationError
+		manifestTypeRejected types.ManifestTypeRejectedError
+		policyRejected       signature.PolicyRequirementError
 	)
 	switch {
 	case err == nil:
@@ -276,6 +278,19 @@ func IsErrorRetryable(err error) bool {
 		// certificate, hostname mismatch) are deterministic misconfiguration:
 		// retrying cannot fix them, and burning the retry budget on every
 		// image of a large imageset only delays the inevitable error.
+		return false
+	case errors.As(err, &manifestTypeRejected):
+		// The destination registry rejected the manifest itself. The type
+		// deliberately has no Unwrap, so the registry's underlying error code
+		// is not visible here, but the rejection is deterministic all the
+		// same: a retry resubmits the same manifest with the same conversion
+		// options, and c/image has already performed the manifest-type
+		// conversion it can do internally.
+		return false
+	case errors.As(err, &policyRejected):
+		// The trust policy (--secure-policy) rejected the image or its
+		// signatures. Deterministic configuration: every retry would evaluate
+		// the same policy against the same image and reject it identically.
 		return false
 	case errors.As(err, &errCoder) && isPermanentErrorCode(errCoder.ErrorCode()):
 		// Registry API errors carry the HTTP status of their code, so the
@@ -326,13 +341,17 @@ func isPermanentClientStatus(statusCode int) bool {
 }
 
 // isPermanentErrorCode applies the HTTP status rule of isPermanentClientStatus
-// to a registry errcode. The blob codes are excepted: registries with eventual
-// consistency (notably Quay) report unknown blobs and uploads transiently
-// while a just-pushed object becomes visible, and they were retryable under
-// the previous upstream classifier as well.
+// to a registry errcode. The blob-upload codes are excepted: a failed upload
+// can succeed when the whole copy is retried with a fresh upload session and a
+// re-read of the source (Quay expires upload sessions and reports
+// BLOB_UPLOAD_INVALID, registries with eventual consistency report unknown
+// blobs and uploads while a just-pushed object becomes visible, and a digest
+// or size mismatch can come from a source stream corrupted in transit). They
+// were retryable under the previous upstream classifier as well.
 func isPermanentErrorCode(code errcode.ErrorCode) bool {
 	switch code {
-	case errcodev2.ErrorCodeBlobUnknown, errcodev2.ErrorCodeBlobUploadUnknown, errcodev2.ErrorCodeManifestBlobUnknown:
+	case errcodev2.ErrorCodeBlobUnknown, errcodev2.ErrorCodeBlobUploadUnknown, errcodev2.ErrorCodeManifestBlobUnknown,
+		errcodev2.ErrorCodeBlobUploadInvalid, errcodev2.ErrorCodeDigestInvalid, errcodev2.ErrorCodeSizeInvalid:
 		return false
 	}
 	return isPermanentClientStatus(code.Descriptor().HTTPStatusCode)
@@ -350,6 +369,10 @@ func isPermanentErrorCode(code errcode.ErrorCode) bool {
 //     delete error for a missing manifest (HTTP 404).
 //   - "Deleting images not implemented": the transport does not support
 //     deletion at all.
+//   - "http: server gave HTTP response to HTTPS client": an HTTPS request was
+//     made to a plain-HTTP registry, i.e. --src-tls-verify=false (or the dest
+//     variant) is missing. Deterministic; matched by message because some
+//     c/image layers drop http.ErrSchemeMismatch from the error chain.
 //   - c/image's messages for 4xx responses whose body could not be parsed as
 //     an errcode payload: the "StatusCode: %d, %q" rewrap produced by
 //     registryHTTPResponseToError and the "error parsing HTTP %d response
@@ -363,7 +386,8 @@ func isPermanentMessage(err error) bool {
 		switch {
 		case strings.Contains(msg, "no instances found for platform"),
 			strings.Contains(msg, "Image may not exist or is not stored with a v2 Schema"),
-			strings.Contains(msg, "Deleting images not implemented"):
+			strings.Contains(msg, "Deleting images not implemented"),
+			strings.Contains(msg, "http: server gave HTTP response to HTTPS client"):
 			return true
 		}
 		if status, ok := messageHTTPStatus(msg); ok && isPermanentClientStatus(status) {
@@ -374,25 +398,32 @@ func isPermanentMessage(err error) bool {
 	return false
 }
 
-// messageHTTPStatus extracts the HTTP status embedded in c/image's messages
-// for responses whose body could not be parsed as an errcode payload: the
+// messageHTTPStatus extracts an HTTP status embedded in c/image's messages for
+// responses whose body could not be parsed as an errcode payload: the
 // "StatusCode: %d, %q" rewrap produced by registryHTTPResponseToError and the
 // "error parsing HTTP %d response body" message of the unexported
-// *docker.unexpectedHTTPResponseError it wraps. The second result reports
-// whether the message carries a status at all.
+// *docker.unexpectedHTTPResponseError it wraps. The markers are searched
+// anywhere in the message, not only as a prefix: c/image's blob reader embeds
+// the registry error of a failed reconnect with %v (no error chain), e.g.
+// "unexpected EOF (after reconnecting, fetching blob: StatusCode: 404, ...)".
+// The second result reports whether the message carries a status at all.
 func messageHTTPStatus(msg string) (statusCode int, ok bool) {
-	if rest, found := strings.CutPrefix(msg, "StatusCode: "); found {
-		if digits, _, found := strings.Cut(rest, ","); found {
-			if status, err := strconv.Atoi(digits); err == nil {
-				return status, true
+	for _, marker := range []string{"StatusCode: ", "error parsing HTTP "} {
+		rest := msg
+		for {
+			i := strings.Index(rest, marker)
+			if i < 0 {
+				break
 			}
-		}
-		return 0, false
-	}
-	if rest, found := strings.CutPrefix(msg, "error parsing HTTP "); found {
-		if digits, _, found := strings.Cut(rest, " response body"); found {
-			if status, err := strconv.Atoi(digits); err == nil {
-				return status, true
+			rest = rest[i+len(marker):]
+			end := 0
+			for end < len(rest) && rest[end] >= '0' && rest[end] <= '9' {
+				end++
+			}
+			if end > 0 {
+				if status, err := strconv.Atoi(rest[:end]); err == nil && status >= 100 && status <= 599 {
+					return status, true
+				}
 			}
 		}
 	}

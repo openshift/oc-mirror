@@ -543,6 +543,60 @@ func TestIsErrorRetryable(t *testing.T) {
 			retryable: true,
 		},
 		{
+			// Upload failures that a fresh upload session can fix: Quay
+			// expires sessions mid-upload and reports BLOB_UPLOAD_INVALID, and
+			// a digest or size mismatch can come from a source stream that was
+			// corrupted in transit. The reviewer verified end to end that a
+			// transient BLOB_UPLOAD_INVALID succeeds on main via an upload
+			// restart and must stay retryable.
+			name:      "errcode BLOB_UPLOAD_INVALID is retryable",
+			err:       fmt.Errorf("writing blob: %w", errcode.Error{Code: errcodev2.ErrorCodeBlobUploadInvalid}),
+			retryable: true,
+		},
+		{
+			name:      "errcode DIGEST_INVALID is retryable",
+			err:       errcode.Error{Code: errcodev2.ErrorCodeDigestInvalid},
+			retryable: true,
+		},
+		{
+			name:      "errcode SIZE_INVALID is retryable",
+			err:       errcode.Error{Code: errcodev2.ErrorCodeSizeInvalid},
+			retryable: true,
+		},
+		{
+			// The trust policy rejection is deterministic configuration: every
+			// retry evaluates the same policy against the same image.
+			name:      "policy rejection is not retryable",
+			err:       fmt.Errorf("Source image rejected: %w", signature.PolicyRequirementError("Refusing to run an image without a signature or pull-spec")),
+			retryable: false,
+		},
+		{
+			// The destination rejected the manifest itself. The type
+			// deliberately has no Unwrap, so the registry's underlying
+			// MANIFEST_INVALID code is invisible; either way, a retry
+			// resubmits an identical manifest.
+			name:      "manifest type rejection is not retryable",
+			err:       fmt.Errorf("writing manifest: %w", types.ManifestTypeRejectedError{Err: errcode.Error{Code: errcodev2.ErrorCodeManifestInvalid, Message: "manifest invalid"}}),
+			retryable: false,
+		},
+		{
+			// HTTPS request to a plain-HTTP registry: --src-tls-verify=false
+			// (or the dest variant) is missing. Deterministic.
+			name: "scheme mismatch is not retryable",
+			err: fmt.Errorf("pinging container registry %s: %w", "localhost:5000",
+				&url.Error{Op: "Get", URL: "https://localhost:5000/v2/", Err: http.ErrSchemeMismatch}),
+			retryable: false,
+		},
+		{
+			// CodeRabbit PR review: the blob reader embeds the registry error
+			// of a failed reconnect with %v (no error chain), so the status
+			// must be recognized mid-message.
+			name: "reconnect 404 embedded in an unexpected EOF is not retryable",
+			err: fmt.Errorf("%w (after reconnecting, fetching blob: %v)",
+				io.ErrUnexpectedEOF, errors.New("StatusCode: 404, \"Not found\"")),
+			retryable: false,
+		},
+		{
 			name:      "errcode MANIFESTUNKNOWN is not retryable",
 			err:       errcode.Error{Code: errcodev2.ErrorCodeManifestUnknown},
 			retryable: false,
