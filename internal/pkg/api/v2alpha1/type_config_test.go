@@ -361,3 +361,48 @@ func TestAdditionalImageGetUniqueName(t *testing.T) {
 		})
 	}
 }
+
+func TestHelmSkipHooksIsValid(t *testing.T) {
+	tests := []struct {
+		name  string
+		value HelmSkipHooks
+		want  bool
+	}{
+		{name: "empty (unset)", value: "", want: true},
+		{name: "test", value: HelmSkipHooksTest, want: true},
+		{name: "none", value: HelmSkipHooksNone, want: true},
+		{name: "all", value: HelmSkipHooksAll, want: true},
+		{name: "invalid string", value: "lifecycle", want: false},
+		{name: "wrong case", value: "ALL", want: false},
+		{name: "boolean string", value: "true", want: false},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, tc.value.IsValid())
+		})
+	}
+}
+
+func TestHelmEffectiveSkipHooks(t *testing.T) {
+	tests := []struct {
+		name      string
+		helmVal   HelmSkipHooks
+		chartVal  HelmSkipHooks
+		wantValue HelmSkipHooks
+	}{
+		{name: "both unset defaults to test", helmVal: "", chartVal: "", wantValue: HelmSkipHooksTest},
+		{name: "helm set, chart unset inherits helm", helmVal: HelmSkipHooksAll, chartVal: "", wantValue: HelmSkipHooksAll},
+		{name: "helm unset, chart set uses chart", helmVal: "", chartVal: HelmSkipHooksNone, wantValue: HelmSkipHooksNone},
+		{name: "chart overrides helm", helmVal: HelmSkipHooksAll, chartVal: HelmSkipHooksNone, wantValue: HelmSkipHooksNone},
+		{name: "chart overrides helm back to test", helmVal: HelmSkipHooksAll, chartVal: HelmSkipHooksTest, wantValue: HelmSkipHooksTest},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			h := Helm{SkipHooks: tc.helmVal}
+			c := Chart{Name: "my-chart", SkipHooks: tc.chartVal}
+			assert.Equal(t, tc.wantValue, h.EffectiveSkipHooks(c))
+		})
+	}
+}

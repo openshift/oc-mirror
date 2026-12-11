@@ -21,6 +21,7 @@ import (
 	"helm.sh/helm/v3/pkg/downloader"
 	"helm.sh/helm/v3/pkg/engine"
 	"helm.sh/helm/v3/pkg/getter"
+	helmrelease "helm.sh/helm/v3/pkg/release"
 	"helm.sh/helm/v3/pkg/releaseutil"
 	helmrepo "helm.sh/helm/v3/pkg/repo"
 	"k8s.io/client-go/util/jsonpath"
@@ -144,7 +145,8 @@ func (lsc *LocalStorageCollector) collectHelmImagesM2D() ([]v2alpha1.CopyImageSc
 				errs = append(errs, fmt.Errorf("invalid platform for chart %q: %w", chart.Name, err))
 				continue
 			}
-			chartImgs, err := getImages(path, chart.ImagePaths...)
+			skipHooks := lsc.Config.Mirror.Helm.EffectiveSkipHooks(chart)
+			chartImgs, err := getImages(path, skipHooks, chart.ImagePaths...)
 			if err != nil {
 				errs = append(errs, err)
 			}
@@ -153,7 +155,7 @@ func (lsc *LocalStorageCollector) collectHelmImagesM2D() ([]v2alpha1.CopyImageSc
 		}
 	}
 
-	allImages, err := prepareM2DCopyBatch(allHelmImages)
+	allImages, err := prepareM2DCopyBatch(uniqueRelatedImages(allHelmImages))
 	if err != nil {
 		lsc.Log.Error(errMsg, err.Error())
 		errs = append(errs, err)
@@ -190,7 +192,8 @@ func (lsc *LocalStorageCollector) collectHelmImagesD2M(generateV1Tags bool) ([]v
 				errs = append(errs, fmt.Errorf("invalid platform for chart %q: %w", chart.Name, err))
 				continue
 			}
-			chartImgs, err := getImages(path, chart.ImagePaths...)
+			skipHooks := lsc.Config.Mirror.Helm.EffectiveSkipHooks(chart)
+			chartImgs, err := getImages(path, skipHooks, chart.ImagePaths...)
 			if err != nil {
 				errs = append(errs, err)
 			}
@@ -199,7 +202,7 @@ func (lsc *LocalStorageCollector) collectHelmImagesD2M(generateV1Tags bool) ([]v
 		}
 	}
 
-	allImages, err := prepareD2MCopyBatch(allHelmImages, generateV1Tags)
+	allImages, err := prepareD2MCopyBatch(uniqueRelatedImages(allHelmImages), generateV1Tags)
 	if err != nil {
 		lsc.Log.Error(errMsg, err.Error())
 		errs = append(errs, err)
@@ -268,7 +271,8 @@ func getHelmImagesFromLocalChart() ([]v2alpha1.RelatedImage, map[string][]v2alph
 			continue
 		}
 
-		imgs, err := getImages(chart.Path, chart.ImagePaths...)
+		skipHooks := lsc.Config.Mirror.Helm.EffectiveSkipHooks(chart)
+		imgs, err := getImages(chart.Path, skipHooks, chart.ImagePaths...)
 		if err != nil {
 			errs = append(errs, err)
 		}
@@ -479,7 +483,7 @@ func buildChartCandidatePath(baseDir, name, ver string) (string, error) {
 	return p, nil
 }
 
-func getImages(path string, imagePaths ...string) (images []v2alpha1.RelatedImage, err error) {
+func getImages(path string, skipHooks v2alpha1.HelmSkipHooks, imagePaths ...string) (images []v2alpha1.RelatedImage, err error) {
 	lsc.Log.Debug("Reading from path %s", path)
 
 	p := getImagesPath(imagePaths...)
@@ -490,11 +494,11 @@ func getImages(path string, imagePaths ...string) (images []v2alpha1.RelatedImag
 	}
 
 	var templates string
-	if templates, err = getHelmTemplates(chart); err != nil {
+	if templates, err = getHelmTemplates(chart, skipHooks); err != nil {
 		return nil, fmt.Errorf("failed to get template %s: %w", chart.Name(), err)
 	}
 
-	// Process each YAML document seperately
+	// Process each YAML document separately
 	for _, templateData := range bytes.Split([]byte(templates), []byte("\n---\n")) {
 		imgs, err := findImages(templateData, p...)
 		if err != nil {
@@ -504,7 +508,23 @@ func getImages(path string, imagePaths ...string) (images []v2alpha1.RelatedImag
 		images = append(images, imgs...)
 	}
 
-	return images, nil
+	return uniqueRelatedImages(images), nil
+}
+
+func uniqueRelatedImages(images []v2alpha1.RelatedImage) []v2alpha1.RelatedImage {
+	if len(images) == 0 {
+		return images
+	}
+	seen := make(map[string]struct{}, len(images))
+	unique := make([]v2alpha1.RelatedImage, 0, len(images))
+	for _, img := range images {
+		if _, ok := seen[img.Image]; ok {
+			continue
+		}
+		seen[img.Image] = struct{}{}
+		unique = append(unique, img)
+	}
+	return unique
 }
 
 // getImagesPath returns known jsonpaths and user defined jsonpaths where images are found
@@ -519,8 +539,13 @@ func getImagesPath(paths ...string) []string {
 	return append(pathlist, paths...)
 }
 
-// getHelmTemplates returns all chart templates
-func getHelmTemplates(ch *helmchart.Chart) (string, error) {
+// getHelmTemplates returns chart templates filtered according to skipHooks.
+func getHelmTemplates(ch *helmchart.Chart, skipHooks v2alpha1.HelmSkipHooks) (string, error) {
+	if !skipHooks.IsValid() {
+		return "", fmt.Errorf("invalid skipHooks value %q: must be one of %q, %q, or %q",
+			skipHooks, v2alpha1.HelmSkipHooksTest, v2alpha1.HelmSkipHooksNone, v2alpha1.HelmSkipHooksAll)
+	}
+
 	out := new(bytes.Buffer)
 	valueOpts := make(map[string]any)
 	caps := chartutil.DefaultCapabilities
@@ -550,22 +575,66 @@ func getHelmTemplates(ch *helmchart.Chart) (string, error) {
 		fmt.Fprintf(out, "---\n# Source: %s\n%s\n", crd.Name, string(crd.File.Data[:]))
 	}
 
-	_, manifests, err := releaseutil.SortManifests(files, caps.APIVersions, releaseutil.InstallOrder)
+	hooks, manifests, err := releaseutil.SortManifests(files, caps.APIVersions, releaseutil.InstallOrder)
 	if err != nil {
 		// We return the files as a big blob of data to help the user debug parser
 		// errors.
-		for name, content := range files {
-			if strings.TrimSpace(content) == "" {
-				continue
-			}
-			fmt.Fprintf(out, "---\n# Source: %s\n%s\n", name, content)
-		}
+		writeRawTemplates(out, files)
 		return out.String(), err
 	}
+	writeSortedTemplates(out, manifests, hooks, skipHooks)
+	return out.String(), nil
+}
+
+func writeRawTemplates(out *bytes.Buffer, files map[string]string) {
+	for name, content := range files {
+		if strings.TrimSpace(content) == "" {
+			continue
+		}
+		fmt.Fprintf(out, "---\n# Source: %s\n%s\n", name, content)
+	}
+}
+
+func writeSortedTemplates(out *bytes.Buffer, manifests []releaseutil.Manifest, hooks []*helmrelease.Hook, skipHooks v2alpha1.HelmSkipHooks) {
 	for _, m := range manifests {
 		fmt.Fprintf(out, "---\n# Source: %s\n%s\n", m.Name, m.Content)
 	}
-	return out.String(), nil
+	for _, h := range hooks {
+		if shouldSkipHook(h, skipHooks) {
+			continue
+		}
+		fmt.Fprintf(out, "---\n# Source: %s\n%s\n", h.Path, h.Manifest)
+	}
+}
+
+func shouldSkipHook(h *helmrelease.Hook, skipHooks v2alpha1.HelmSkipHooks) bool {
+	if h == nil {
+		return true
+	}
+	switch skipHooks {
+	case v2alpha1.HelmSkipHooksAll:
+		return true
+	case v2alpha1.HelmSkipHooksNone:
+		return false
+	case "", v2alpha1.HelmSkipHooksTest:
+		return isHelmTestHook(h)
+	default:
+		return isHelmTestHook(h)
+	}
+}
+
+// isHelmTestHook reports whether a Helm hook only triggers on test events.
+// Hooks that combine test with lifecycle events (e.g. "test,pre-install") return false.
+func isHelmTestHook(h *helmrelease.Hook) bool {
+	if h == nil || len(h.Events) == 0 {
+		return false
+	}
+	for _, event := range h.Events {
+		if event != helmrelease.HookTest {
+			return false
+		}
+	}
+	return true
 }
 
 // findImages will return images from parsed object
