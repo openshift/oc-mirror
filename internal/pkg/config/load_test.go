@@ -116,6 +116,59 @@ mirror:
 			assertion: require.Error,
 			expError:  `decode ImageSetConfiguration: json: unknown field "foo"`,
 		},
+		{
+			name: "Valid/HelmSkipHooks",
+			inline: `
+apiVersion: mirror.openshift.io/v2alpha1
+kind: ImageSetConfiguration
+mirror:
+  helm:
+    skipHooks: all
+    repositories:
+      - name: podinfo
+        url: https://stefanprodan.github.io/podinfo
+        charts:
+          - name: podinfo
+            version: 5.0.0
+            skipHooks: none
+    local:
+      - name: local-chart
+        path: /test/chart.tgz
+        skipHooks: test
+`,
+			assertion: require.NoError,
+			expConfig: v2alpha1.ImageSetConfigurationSpec{
+				Mirror: v2alpha1.Mirror{
+					Helm: v2alpha1.Helm{
+						SkipHooks: v2alpha1.HelmSkipHooksAll,
+						Repositories: []v2alpha1.Repository{
+							{
+								Name: "podinfo",
+								URL:  "https://stefanprodan.github.io/podinfo",
+								Charts: []v2alpha1.Chart{
+									{Name: "podinfo", Version: "5.0.0", SkipHooks: v2alpha1.HelmSkipHooksNone},
+								},
+							},
+						},
+						Local: []v2alpha1.Chart{
+							{Name: "local-chart", Path: "/test/chart.tgz", SkipHooks: v2alpha1.HelmSkipHooksTest},
+						},
+					},
+				},
+			},
+		},
+		{
+			name: "Invalid/HelmSkipHooksBooleanType",
+			inline: `
+apiVersion: mirror.openshift.io/v2alpha1
+kind: ImageSetConfiguration
+mirror:
+  helm:
+    skipHooks: true
+`,
+			assertion: require.Error,
+			expError:  `decode ImageSetConfiguration: json: cannot unmarshal bool into Go struct field Helm.ImageSetConfigurationSpec.mirror.helm.skipHooks of type v2alpha1.HelmSkipHooks`,
+		},
 	}
 
 	for _, s := range specs {
