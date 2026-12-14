@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/otiai10/copy"
@@ -18,7 +19,18 @@ const (
 	systemRegistriesDirPath string = "/etc/containers/registries.d"
 	containersSubPath       string = "containers"
 	registriesDSubPath      string = "registries.d"
+	// defaultRegistry is the key, in the registry hosts given to PrepareRegistrydCustomDir,
+	// that stands for the default-docker configuration used by registries without their own.
+	defaultRegistry string = "default"
+	// registryConfigExtension is the extension of the registries.d files that containers/image reads.
+	registryConfigExtension string = ".yaml"
 )
+
+// registryConfigFile is a registries.d configuration file and its parsed contents.
+type registryConfigFile struct {
+	path   string
+	config registryConfiguration
+}
 
 var userRegistriesDir = filepath.FromSlash(".config/containers/registries.d")
 
@@ -77,11 +89,24 @@ func copyDefaultConfigsToWorkingDir(defaultRegistrydConfigPath, customRegistrydC
 		return fmt.Errorf("error creating folder %s %w", filepath.Dir(customRegistrydConfigPath), err)
 	}
 
-	if _, err := os.Stat(defaultRegistrydConfigPath); errors.Is(err, os.ErrNotExist) {
-		return nil
+	// A previous run may have left the copy as a symlink to the user's registries.d directory.
+	// Remove the link, not its target, so that the copy below is not made into that directory.
+	if info, err := os.Lstat(customRegistrydConfigPath); err == nil && info.Mode()&os.ModeSymlink != 0 {
+		if err := os.Remove(customRegistrydConfigPath); err != nil {
+			return fmt.Errorf("error removing symlink %s %w", customRegistrydConfigPath, err)
+		}
 	}
 
-	if err := copy.Copy(defaultRegistrydConfigPath, customRegistrydConfigPath); err != nil {
+	// Copy the contents of a symlinked registries.d directory, not the symlink itself.
+	sourceRegistrydConfigPath, err := filepath.EvalSymlinks(defaultRegistrydConfigPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("error resolving %s %w", defaultRegistrydConfigPath, err)
+	}
+
+	if err := copy.Copy(sourceRegistrydConfigPath, customRegistrydConfigPath); err != nil {
 		return fmt.Errorf("error copying from dir %s to %s %w", defaultRegistrydConfigPath, filepath.Dir(customRegistrydConfigPath), err)
 	}
 
@@ -95,6 +120,13 @@ func addRegistriesd(customizableRegistriesDir string, registries map[string]stru
 		return err
 	}
 
+	if _, ok := registries[defaultRegistry]; ok {
+		delete(registries, defaultRegistry)
+		if err := enableDefaultDockerSigstoreAttachments(customizableRegistriesDir, configs); err != nil {
+			return err
+		}
+	}
+
 	mandatoryRegistriesWithoutConfig(configs, registries)
 
 	for reg := range registries {
@@ -105,58 +137,90 @@ func addRegistriesd(customizableRegistriesDir string, registries map[string]stru
 	return nil
 }
 
+// enableDefaultDockerSigstoreAttachments makes the default-docker configuration use sigstore
+// attachments, which registries without their own configuration (e.g. the source registries)
+// rely on to have their sigstore signatures copied, unless use-sigstore-attachments is already
+// set explicitly. The other default-docker settings, e.g. a lookaside-staging location, are kept.
+//
+// containers/image rejects a default-docker defined in more than one file, so the file that
+// already defines it is updated. When no file defines it, default.yaml is used.
+func enableDefaultDockerSigstoreAttachments(customizableRegistriesDir string, configFiles []registryConfigFile) error {
+	target := registryConfigFile{path: filepath.Join(customizableRegistriesDir, fileName(defaultRegistry))}
+	if i := slices.IndexFunc(configFiles, func(f registryConfigFile) bool { return f.config.DefaultDocker != nil }); i >= 0 {
+		target = configFiles[i]
+	} else if i := slices.IndexFunc(configFiles, func(f registryConfigFile) bool { return f.path == target.path }); i >= 0 {
+		target = configFiles[i]
+	}
+
+	var defaultDocker registryNamespace
+	if target.config.DefaultDocker != nil {
+		defaultDocker = *target.config.DefaultDocker
+	}
+	if defaultDocker.UseSigstoreAttachments != nil {
+		return nil
+	}
+	defaultDocker.UseSigstoreAttachments = boolPtr(true)
+	target.config.DefaultDocker = &defaultDocker
+
+	return writeRegistryConfigFile(target.path, target.config)
+}
+
 func addRegistryd(customizableRegistriesDir, registryHost string) error {
 	registryFileName := fileName(registryHost)
 	registryFileAbsPath := filepath.Join(customizableRegistriesDir, registryFileName)
 
-	return createRegistryConfigFile(registryFileAbsPath, registryHost)
+	return writeRegistryConfigFile(registryFileAbsPath, registryConfiguration{
+		Docker: map[string]registryNamespace{
+			registryHost: {
+				UseSigstoreAttachments: boolPtr(true),
+			},
+		},
+	})
 }
 
 func fileName(registryURL string) string {
-	return registryURL + ".yaml"
+	return registryURL + registryConfigExtension
 }
 
-func createRegistryConfigFile(registryFileAbsPath, registryHost string) error {
-	err := os.MkdirAll(filepath.Dir(registryFileAbsPath), 0755)
+// writeRegistryConfigFile writes a temporary file and renames it to registryFileAbsPath, so that a
+// symlink copied from the user's registries.d is replaced instead of followed, and a read-only copy
+// does not need to be writable.
+func writeRegistryConfigFile(registryFileAbsPath string, registryConfigStruct registryConfiguration) error {
+	registryDir := filepath.Dir(registryFileAbsPath)
+	err := os.MkdirAll(registryDir, 0755)
 	if err != nil {
 		return fmt.Errorf("error creating cache")
-	}
-	registryConfigFile, err := os.Create(registryFileAbsPath)
-	if err != nil {
-		return fmt.Errorf("error creating registry config file %w", err)
-	}
-	defer registryConfigFile.Close()
-
-	var registryConfigStruct registryConfiguration
-	if registryHost != "default" {
-		registryConfigStruct = registryConfiguration{
-			Docker: map[string]registryNamespace{
-				registryHost: {
-					UseSigstoreAttachments: boolPtr(true),
-				},
-			},
-			DefaultDocker: nil,
-		}
-	} else {
-		registryConfigStruct = registryConfiguration{
-			DefaultDocker: &registryNamespace{UseSigstoreAttachments: boolPtr(true)},
-		}
 	}
 
 	ccBytes, err := yaml.Marshal(registryConfigStruct)
 	if err != nil {
 		return fmt.Errorf("error marshaling registry config struct %w", err)
 	}
-	_, err = registryConfigFile.Write(ccBytes)
+
+	// not a registryConfigExtension file, so that containers/image never reads it
+	tmpFile, err := os.CreateTemp(registryDir, "."+filepath.Base(registryFileAbsPath)+".*.tmp")
 	if err != nil {
+		return fmt.Errorf("error creating registry config file %w", err)
+	}
+	defer os.Remove(tmpFile.Name()) // no-op once renamed
+
+	if _, err := tmpFile.Write(ccBytes); err != nil {
+		tmpFile.Close()
 		return fmt.Errorf("error wring the registry config file %w", err)
+	}
+	if err := tmpFile.Close(); err != nil {
+		return fmt.Errorf("error writing the registry config file %w", err)
+	}
+	if err := os.Rename(tmpFile.Name(), registryFileAbsPath); err != nil {
+		return fmt.Errorf("error writing the registry config file %w", err)
 	}
 
 	return nil
 }
 
-func loadRegistryConfigFiles(customizableRegistriesDir string) ([]registryConfiguration, error) {
-	configFiles := []registryConfiguration{}
+// loadRegistryConfigFiles parses the registries.d files that containers/image reads.
+func loadRegistryConfigFiles(customizableRegistriesDir string) ([]registryConfigFile, error) {
+	configFiles := []registryConfigFile{}
 
 	files, err := os.ReadDir(customizableRegistriesDir)
 	if err != nil {
@@ -164,7 +228,7 @@ func loadRegistryConfigFiles(customizableRegistriesDir string) ([]registryConfig
 	}
 
 	for _, file := range files {
-		if file.IsDir() {
+		if file.IsDir() || filepath.Ext(file.Name()) != registryConfigExtension {
 			continue
 		}
 
@@ -174,30 +238,21 @@ func loadRegistryConfigFiles(customizableRegistriesDir string) ([]registryConfig
 		if registryConfigStruct, err = parser.ParseYamlFile[registryConfiguration](filePath); err != nil {
 			return nil, configUnmarshalError{err: err}
 		}
-		configFiles = append(configFiles, registryConfigStruct)
+		configFiles = append(configFiles, registryConfigFile{path: filePath, config: registryConfigStruct})
 	}
 
 	return configFiles, nil
 }
 
-func mandatoryRegistriesWithoutConfig(configFiles []registryConfiguration, registries map[string]struct{}) {
+func mandatoryRegistriesWithoutConfig(configFiles []registryConfigFile, registries map[string]struct{}) {
 	zeroStruct := registryNamespace{}
 	for _, configFile := range configFiles {
-		if configFile.DefaultDocker != nil && *configFile.DefaultDocker != zeroStruct {
-			delete(registries, "default")
-		}
-
-		if len(configFile.Docker) == 0 {
-			continue
-		}
-
-		for dockerReg, dockerRegValue := range configFile.Docker {
+		for dockerReg, dockerRegValue := range configFile.config.Docker {
 			for registry := range registries {
 				if strings.Contains(dockerReg, registry) && dockerRegValue != zeroStruct {
 					delete(registries, registry)
 				}
 			}
 		}
-
 	}
 }

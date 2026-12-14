@@ -102,6 +102,30 @@ var _ = Describe("signatures", func() {
 		expectOnlySignatureTagsRemain(*testRegistry)
 	})
 
+	// OCPBUGS-156893
+	It("should mirror signatures when the registries.d default-docker does not set use-sigstore-attachments", func() {
+		registriesDir := GinkgoT().TempDir()
+		defaultDocker := "default-docker:\n  lookaside-staging: file://" + GinkgoT().TempDir() + "\n"
+		Expect(os.WriteFile(filepath.Join(registriesDir, "default.yaml"), []byte(defaultDocker), 0o600)).To(Succeed())
+
+		By("running mirrorToDisk with a default-docker that only sets a lookaside-staging location")
+		result, err := runner.MirrorToDisk(ctx, filepath.Join(iscDir, iscSignatures), workDir, "--registries.d", registriesDir)
+		expectOcMirrorCommandSuccess(result, err)
+
+		By("running diskToMirror")
+		result, err = runner.DiskToMirror(ctx, filepath.Join(iscDir, iscSignatures), workDir, testRegistry.Endpoint(),
+			"--dest-tls-verify=false", "--registries.d", registriesDir)
+		expectOcMirrorCommandSuccess(result, err)
+
+		By("verifying signatures are present in the local registry")
+		expectSignaturesInRegistry(*testRegistry)
+
+		By("verifying the user's registries.d was not modified")
+		content, err := os.ReadFile(filepath.Join(registriesDir, "default.yaml"))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(string(content)).To(Equal(defaultDocker))
+	})
+
 	It("fails gracefully when it fails to retrieve the release signature", func() {
 		// Use a plain, unseeded working directory so no cached signature is found,
 		// forcing oc-mirror to fetch it from OCP_SIGNATURE_URL.
