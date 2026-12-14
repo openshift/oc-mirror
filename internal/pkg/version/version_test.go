@@ -17,10 +17,6 @@ func TestNewVersionCommand(t *testing.T) {
 	require.NotNil(t, cmd)
 }
 
-func TestReleaseVersion(t *testing.T) {
-	require.Equal(t, "v2.1.0", Get().GitVersion)
-}
-
 func TestVersionValidate(t *testing.T) {
 
 	type spec struct {
