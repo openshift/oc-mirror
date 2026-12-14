@@ -8,7 +8,6 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/otiai10/copy"
 	"go.podman.io/storage/pkg/fileutils"
 	"sigs.k8s.io/yaml"
 
@@ -84,33 +83,97 @@ func GetWorkingDirRegistrydConfigPath(workingDir string) string {
 	return filepath.Join(workingDir, containersSubPath, registriesDSubPath)
 }
 
+// copyDefaultConfigsToWorkingDir copies to customRegistrydConfigPath the content that containers/image
+// reads from the registries.d files in defaultRegistrydConfigPath. Like containers/image, it follows
+// symlinks, including relative ones that point out of the directory, and skips the files that do not
+// resolve. The copies are regular files, so that they keep that content in the working-dir, and
+// writing them never reaches the user's files through a symlink left by a previous run.
 func copyDefaultConfigsToWorkingDir(defaultRegistrydConfigPath, customRegistrydConfigPath string) error {
-	if err := os.MkdirAll(filepath.Dir(customRegistrydConfigPath), 0755); err != nil {
-		return fmt.Errorf("error creating folder %s %w", filepath.Dir(customRegistrydConfigPath), err)
-	}
-
 	// A previous run may have left the copy as a symlink to the user's registries.d directory.
 	// Remove the link, not its target, so that the copy below is not made into that directory.
-	if info, err := os.Lstat(customRegistrydConfigPath); err == nil && info.Mode()&os.ModeSymlink != 0 {
-		if err := os.Remove(customRegistrydConfigPath); err != nil {
-			return fmt.Errorf("error removing symlink %s %w", customRegistrydConfigPath, err)
-		}
+	if err := removeSymlink(customRegistrydConfigPath); err != nil {
+		return err
 	}
 
-	// Copy the contents of a symlinked registries.d directory, not the symlink itself.
-	sourceRegistrydConfigPath, err := filepath.EvalSymlinks(defaultRegistrydConfigPath)
+	if err := os.MkdirAll(customRegistrydConfigPath, 0755); err != nil {
+		return fmt.Errorf("error creating folder %s %w", customRegistrydConfigPath, err)
+	}
+
+	// This copy never creates symlinks: the ones left by an earlier version would keep pointing to
+	// the user's files, and make the archive of the working-dir fail.
+	if err := removeSymlinks(customRegistrydConfigPath); err != nil {
+		return err
+	}
+
+	files, err := os.ReadDir(defaultRegistrydConfigPath)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
 	if err != nil {
-		return fmt.Errorf("error resolving %s %w", defaultRegistrydConfigPath, err)
+		return fmt.Errorf("error reading dir %s %w", defaultRegistrydConfigPath, err)
 	}
 
-	if err := copy.Copy(sourceRegistrydConfigPath, customRegistrydConfigPath); err != nil {
-		return fmt.Errorf("error copying from dir %s to %s %w", defaultRegistrydConfigPath, filepath.Dir(customRegistrydConfigPath), err)
+	for _, file := range files {
+		if !isRegistryConfigEntry(file) {
+			continue
+		}
+		sourcePath := filepath.Join(defaultRegistrydConfigPath, file.Name())
+		if err := copyRegistryConfigFile(sourcePath, filepath.Join(customRegistrydConfigPath, file.Name())); err != nil {
+			return err
+		}
 	}
 
 	return nil
+}
+
+// isRegistryConfigEntry reports whether containers/image reads the registries.d entry: a file, or a
+// symlink, with the registryConfigExtension.
+func isRegistryConfigEntry(entry os.DirEntry) bool {
+	return !entry.IsDir() && filepath.Ext(entry.Name()) == registryConfigExtension
+}
+
+// removeSymlink removes path, but not its target, when it is a symlink.
+func removeSymlink(path string) error {
+	if info, err := os.Lstat(path); err == nil && info.Mode()&os.ModeSymlink != 0 {
+		if err := os.Remove(path); err != nil {
+			return fmt.Errorf("error removing symlink %s %w", path, err)
+		}
+	}
+	return nil
+}
+
+// removeSymlinks removes the symlinks in dir, but not their targets.
+func removeSymlinks(dir string) error {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return fmt.Errorf("error reading dir %s %w", dir, err)
+	}
+	for _, entry := range entries {
+		if entry.Type()&os.ModeSymlink == 0 {
+			continue
+		}
+		if err := os.Remove(filepath.Join(dir, entry.Name())); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("error removing symlink %s %w", filepath.Join(dir, entry.Name()), err)
+		}
+	}
+	return nil
+}
+
+// copyRegistryConfigFile writes the content of sourcePath, following symlinks, to a regular file at
+// targetPath. A dangling symlink, which containers/image skips too, is not copied, and the copy that a
+// previous run made while it resolved is removed.
+func copyRegistryConfigFile(sourcePath, targetPath string) error {
+	content, err := os.ReadFile(sourcePath)
+	if errors.Is(err, os.ErrNotExist) {
+		if err := os.Remove(targetPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("error removing %s %w", targetPath, err)
+		}
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("error reading registry config file %w", err)
+	}
+	return writeFileAtomically(targetPath, content)
 }
 
 func addRegistriesd(customizableRegistriesDir string, registries map[string]struct{}) error {
@@ -182,36 +245,38 @@ func fileName(registryURL string) string {
 	return registryURL + registryConfigExtension
 }
 
-// writeRegistryConfigFile writes a temporary file and renames it to registryFileAbsPath, so that a
-// symlink copied from the user's registries.d is replaced instead of followed, and a read-only copy
-// does not need to be writable.
 func writeRegistryConfigFile(registryFileAbsPath string, registryConfigStruct registryConfiguration) error {
-	registryDir := filepath.Dir(registryFileAbsPath)
-	err := os.MkdirAll(registryDir, 0755)
-	if err != nil {
-		return fmt.Errorf("error creating cache")
-	}
-
 	ccBytes, err := yaml.Marshal(registryConfigStruct)
 	if err != nil {
 		return fmt.Errorf("error marshaling registry config struct %w", err)
 	}
 
+	return writeFileAtomically(registryFileAbsPath, ccBytes)
+}
+
+// writeFileAtomically writes a temporary file and renames it to path, so that a symlink left in the
+// working-dir is replaced instead of followed, and a read-only file does not need to be writable.
+func writeFileAtomically(path string, content []byte) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return fmt.Errorf("error creating folder %s %w", dir, err)
+	}
+
 	// not a registryConfigExtension file, so that containers/image never reads it
-	tmpFile, err := os.CreateTemp(registryDir, "."+filepath.Base(registryFileAbsPath)+".*.tmp")
+	tmpFile, err := os.CreateTemp(dir, "."+filepath.Base(path)+".*.tmp")
 	if err != nil {
 		return fmt.Errorf("error creating registry config file %w", err)
 	}
 	defer os.Remove(tmpFile.Name()) // no-op once renamed
 
-	if _, err := tmpFile.Write(ccBytes); err != nil {
+	if _, err := tmpFile.Write(content); err != nil {
 		tmpFile.Close()
 		return fmt.Errorf("error wring the registry config file %w", err)
 	}
 	if err := tmpFile.Close(); err != nil {
 		return fmt.Errorf("error writing the registry config file %w", err)
 	}
-	if err := os.Rename(tmpFile.Name(), registryFileAbsPath); err != nil {
+	if err := os.Rename(tmpFile.Name(), path); err != nil {
 		return fmt.Errorf("error writing the registry config file %w", err)
 	}
 
@@ -228,7 +293,7 @@ func loadRegistryConfigFiles(customizableRegistriesDir string) ([]registryConfig
 	}
 
 	for _, file := range files {
-		if file.IsDir() || filepath.Ext(file.Name()) != registryConfigExtension {
+		if !isRegistryConfigEntry(file) {
 			continue
 		}
 

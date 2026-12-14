@@ -106,7 +106,8 @@ var _ = Describe("signatures", func() {
 	It("should mirror signatures when the registries.d default-docker does not set use-sigstore-attachments", func() {
 		registriesDir := GinkgoT().TempDir()
 		defaultDocker := "default-docker:\n  lookaside-staging: file://" + GinkgoT().TempDir() + "\n"
-		Expect(os.WriteFile(filepath.Join(registriesDir, "default.yaml"), []byte(defaultDocker), 0o600)).To(Succeed())
+		Expect(os.WriteFile(filepath.Join(registriesDir, "default.yaml"), []byte(defaultDocker), 0o600)).To(Succeed(),
+			"failed to write default.yaml to the test registries.d")
 
 		By("running mirrorToDisk with a default-docker that only sets a lookaside-staging location")
 		result, err := runner.MirrorToDisk(ctx, filepath.Join(iscDir, iscSignatures), workDir, "--registries.d", registriesDir)
@@ -122,8 +123,8 @@ var _ = Describe("signatures", func() {
 
 		By("verifying the user's registries.d was not modified")
 		content, err := os.ReadFile(filepath.Join(registriesDir, "default.yaml"))
-		Expect(err).NotTo(HaveOccurred())
-		Expect(string(content)).To(Equal(defaultDocker))
+		Expect(err).NotTo(HaveOccurred(), "failed to read the user's registries.d default.yaml")
+		Expect(string(content)).To(Equal(defaultDocker), "oc-mirror modified the user's registries.d default.yaml")
 	})
 
 	It("fails gracefully when it fails to retrieve the release signature", func() {
