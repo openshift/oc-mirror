@@ -2,14 +2,20 @@ package mirror
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"path/filepath"
+	"syscall"
 	"testing"
 
 	"github.com/google/go-containerregistry/pkg/registry"
 	"github.com/stretchr/testify/assert"
 	"go.podman.io/image/v5/copy"
+	"go.podman.io/image/v5/docker"
 	"go.podman.io/image/v5/signature"
 	"go.podman.io/image/v5/types"
 
@@ -236,6 +242,157 @@ func TestMirrorParseMultiArch(t *testing.T) {
 
 	_, err := parseMultiArch("other")
 	assert.Equal(t, "unknown multi-arch option \"other\". Choose one of the supported options: 'system', 'all', or 'index-only'", err.Error())
+}
+
+func TestIsErrorRetryable(t *testing.T) {
+	// wrapLikeSignatureUpload reproduces the error chain returned by
+	// go.podman.io/image when a registry rejects a signature manifest upload.
+	wrapLikeSignatureUpload := func(err error) error {
+		return fmt.Errorf("copying image 3/4 from manifest list: writing signatures: %w",
+			fmt.Errorf("uploading manifest sha256-0123.sig to example.com/ns/image: %w", err))
+	}
+	httpStatusError := func(statusCode int) error {
+		return docker.UnexpectedHTTPStatusError{StatusCode: statusCode}
+	}
+
+	tests := []struct {
+		name      string
+		err       error
+		retryable bool
+	}{
+		{
+			name:      "nil error is not retryable",
+			err:       nil,
+			retryable: false,
+		},
+		{
+			name:      "500 internal server error is retryable",
+			err:       httpStatusError(http.StatusInternalServerError),
+			retryable: true,
+		},
+		{
+			name:      "501 not implemented is retryable",
+			err:       httpStatusError(http.StatusNotImplemented),
+			retryable: true,
+		},
+		{
+			name:      "502 bad gateway is retryable",
+			err:       httpStatusError(http.StatusBadGateway),
+			retryable: true,
+		},
+		{
+			name:      "503 service unavailable is retryable",
+			err:       httpStatusError(http.StatusServiceUnavailable),
+			retryable: true,
+		},
+		{
+			name:      "504 gateway timeout is retryable",
+			err:       httpStatusError(http.StatusGatewayTimeout),
+			retryable: true,
+		},
+		{
+			name:      "wrapped 500 internal server error is retryable",
+			err:       wrapLikeSignatureUpload(httpStatusError(http.StatusInternalServerError)),
+			retryable: true,
+		},
+		{
+			name:      "wrapped 501 not implemented is retryable",
+			err:       wrapLikeSignatureUpload(httpStatusError(http.StatusNotImplemented)),
+			retryable: true,
+		},
+		{
+			name:      "wrapped 502 bad gateway is retryable",
+			err:       wrapLikeSignatureUpload(httpStatusError(http.StatusBadGateway)),
+			retryable: true,
+		},
+		{
+			name:      "wrapped 503 service unavailable is retryable",
+			err:       wrapLikeSignatureUpload(httpStatusError(http.StatusServiceUnavailable)),
+			retryable: true,
+		},
+		{
+			name:      "wrapped 504 gateway timeout is retryable",
+			err:       wrapLikeSignatureUpload(httpStatusError(http.StatusGatewayTimeout)),
+			retryable: true,
+		},
+		{
+			name:      "400 bad request is not retryable",
+			err:       httpStatusError(http.StatusBadRequest),
+			retryable: false,
+		},
+		{
+			name:      "401 unauthorized is not retryable",
+			err:       httpStatusError(http.StatusUnauthorized),
+			retryable: false,
+		},
+		{
+			name:      "404 not found is not retryable",
+			err:       httpStatusError(http.StatusNotFound),
+			retryable: false,
+		},
+		{
+			name:      "505 http version not supported is not retryable",
+			err:       httpStatusError(http.StatusHTTPVersionNotSupported),
+			retryable: false,
+		},
+		{
+			name:      "wrapped 404 not found is not retryable",
+			err:       wrapLikeSignatureUpload(httpStatusError(http.StatusNotFound)),
+			retryable: false,
+		},
+		{
+			name:      "wrapped 505 http version not supported is not retryable",
+			err:       wrapLikeSignatureUpload(httpStatusError(http.StatusHTTPVersionNotSupported)),
+			retryable: false,
+		},
+		{
+			name:      "context deadline exceeded is retryable",
+			err:       context.DeadlineExceeded,
+			retryable: true,
+		},
+		{
+			name:      "wrapped context deadline exceeded is retryable",
+			err:       fmt.Errorf("copying image: %w", context.DeadlineExceeded),
+			retryable: true,
+		},
+		{
+			name:      "context canceled is not retryable",
+			err:       context.Canceled,
+			retryable: false,
+		},
+		{
+			name:      "wrapped context canceled is not retryable",
+			err:       fmt.Errorf("copying image: %w", context.Canceled),
+			retryable: false,
+		},
+		{
+			// The remaining cases are delegated to go.podman.io/common/pkg/retry.
+			name:      "connection refused is retryable",
+			err:       syscall.ECONNREFUSED,
+			retryable: true,
+		},
+		{
+			name:      "network operation error with connection reset is retryable",
+			err:       &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNRESET},
+			retryable: true,
+		},
+		{
+			name:      "wrapped connection refused is retryable",
+			err:       fmt.Errorf("pinging container registry: %w", syscall.ECONNREFUSED),
+			retryable: true,
+		},
+		{
+			name:      "unrelated error is not retryable",
+			err:       errors.New("unrelated error"),
+			retryable: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.retryable, isErrorRetryable(tt.err))
+		})
+	}
 }
 
 type (
