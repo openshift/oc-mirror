@@ -238,11 +238,6 @@ func retryOptionsFrom(opts *CopyOptions) *retry.Options {
 	return &ro
 }
 
-// RetryOptionsFrom is the retry policy used for registry copy and delete.
-func RetryOptionsFrom(opts *CopyOptions) *retry.Options {
-	return retryOptionsFrom(opts)
-}
-
 type retryDecision uint8
 
 const (
@@ -600,7 +595,11 @@ func (o *Mirror) delete(ctx context.Context, image string, opts *CopyOptions) er
 	// is tracked as a follow-up.
 	return retry.IfNecessary(ctx, func() error {
 		err := imageRef.DeleteImage(ctx, sysCtx)
-		if err != nil {
+		// A manifest that is already gone is the result delete was asked for.
+		// Release tags in one repository can name that manifest, and the registry
+		// drops every tag when the manifest is removed, so a later tag returns
+		// the same result as a tag that was never there.
+		if err != nil && !manifestAbsent(err) {
 			return err
 		}
 		return nil
@@ -616,6 +615,20 @@ func deleteRetryOptionsFrom(opts *CopyOptions) *retry.Options {
 		ro = *opts.RetryOpts
 	}
 	return &ro
+}
+
+// manifestAbsent reports the registry response for a manifest that is not there.
+// The GET inside containers/image turns HTTP 404 into a fixed sentence. A DELETE
+// that loses a race returns the distribution MANIFEST_UNKNOWN code.
+func manifestAbsent(err error) bool {
+	if err == nil {
+		return false
+	}
+	var regErr errcode.Error
+	if errors.As(err, &regErr) && regErr.Code == errcodev2.ErrorCodeManifestUnknown {
+		return true
+	}
+	return strings.Contains(err.Error(), "Image may not exist or is not stored with a v2 Schema in a v2 registry")
 }
 
 // determinePlatformSelection determines the image list selection and platform filters

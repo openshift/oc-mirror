@@ -228,6 +228,17 @@ func TestMirrorDelete(t *testing.T) {
 		}
 	})
 
+	t.Run("deleting the same tag again succeeds", func(t *testing.T) {
+		err = New(NewMirrorCopy(), NewMirrorDelete()).Run(context.Background(), src, dest, "delete", &opts)
+		require.NoError(t, err)
+	})
+
+	t.Run("deleting a tag that was never pushed succeeds", func(t *testing.T) {
+		missing := consts.DockerProtocol + u.Host + "/albo-test:missing"
+		err = New(NewMirrorCopy(), NewMirrorDelete()).Run(context.Background(), src, missing, "delete", &opts)
+		require.NoError(t, err)
+	})
+
 	t.Run("Testing Mirror : delete should fail", func(t *testing.T) {
 		err = New(NewMirrorCopy(), NewMirrorDelete()).Run(context.Background(), src, "broken", "delete", &opts)
 		assert.Equal(t, "invalid source name broken: Invalid image name \"broken\", expected colon-separated transport:reference", err.Error())
@@ -991,6 +1002,21 @@ func TestIsErrorRetryable(t *testing.T) {
 			assert.Equal(t, tt.retryable, IsErrorRetryable(tt.err))
 		})
 	}
+}
+
+func TestManifestAbsent(t *testing.T) {
+	absent := fmt.Errorf("Unable to delete localhost:5000/ns/app:tag. Image may not exist or is not stored with a v2 Schema in a v2 registry")
+	assert.True(t, manifestAbsent(absent))
+	assert.True(t, manifestAbsent(fmt.Errorf("deleting localhost:5000/ns/app:tag: %w", errcode.Error{
+		Code:    errcodev2.ErrorCodeManifestUnknown,
+		Message: "manifest unknown",
+	})))
+	assert.False(t, manifestAbsent(fmt.Errorf("deleting localhost:5000/ns/app:tag: %w", errcode.Error{
+		Code:    errcode.ErrorCodeUnauthorized,
+		Message: "authentication required",
+	})))
+	assert.False(t, manifestAbsent(docker.UnexpectedHTTPStatusError{StatusCode: http.StatusInternalServerError}))
+	assert.False(t, manifestAbsent(nil))
 }
 
 func TestRetryOptionsFrom(t *testing.T) {

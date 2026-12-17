@@ -16,10 +16,6 @@ import (
 	"github.com/openshift/oc-mirror/v2/internal/pkg/consts"
 
 	"github.com/opencontainers/go-digest"
-	"go.podman.io/common/pkg/retry"
-	"go.podman.io/image/v5/docker"
-	"go.podman.io/image/v5/transports/alltransports"
-	"go.podman.io/image/v5/types"
 
 	"github.com/openshift/oc-mirror/v2/internal/pkg/api/v2alpha1"
 	"github.com/openshift/oc-mirror/v2/internal/pkg/archive"
@@ -43,11 +39,6 @@ type DeleteImages struct {
 	SigHandler       signature.SignatureInterface
 	LocalStorageDisk string
 	LocalStorageFQDN string
-
-	// resolveManifest, when set, reports the manifest digest currently stored at a
-	// destination reference. Tests use it in place of a registry. Production leaves
-	// it nil and reads the destination (or, for a cache task, the local cache).
-	resolveManifest func(ctx context.Context, ref string, cache bool) (digest.Digest, error)
 }
 
 // WriteDeleteMetaData
@@ -118,9 +109,8 @@ func (o DeleteImages) WriteDeleteMetaData(ctx context.Context, images []v2alpha1
 // processDeleteItems processes the list of images and returns delete items.
 // Identical image destinations are kept once, and a signature tag shared by several
 // images is kept once. Those two sets are separate: an image is not dropped because
-// its destination equals a signature tag already written. Different tags are kept
-// even when their origins share a digest. The destination registry decides whether
-// those tags are one manifest.
+// its destination equals a signature tag already written. Different tags are kept.
+// Phase 2 deletes each of them, and a manifest that is already gone succeeds.
 func (o DeleteImages) processDeleteItems(ctx context.Context, images []v2alpha1.CopyImageSchema) []v2alpha1.DeleteItem {
 	seenImages := make(map[string]struct{}, len(images))
 	seenSigs := make(map[string]struct{}, len(images))
@@ -158,9 +148,6 @@ func (o DeleteImages) DeleteRegistryImages(deleteImageList v2alpha1.DeleteImageL
 	o.Log.Debug("deleting images from remote registry")
 	tasks, allErrs := o.deleteTasks(deleteImageList.Items)
 	tasks = dedupeExactDestinations(tasks)
-	if o.deletingFromRegistry() {
-		tasks = o.collapseSharedManifests(tasks)
-	}
 
 	o.Opts.Stdout = io.Discard
 	if o.deletingFromRegistry() {
@@ -176,8 +163,6 @@ func (o DeleteImages) DeleteRegistryImages(deleteImageList v2alpha1.DeleteImageL
 // deleteTask is one deletion handed to the batch worker.
 type deleteTask struct {
 	schema v2alpha1.CopyImageSchema
-	// cache is set for the local cache deletion added by --force-cache-delete.
-	cache bool
 }
 
 // deleteTasks validates each planned reference and builds the remote deletion plus,
@@ -228,7 +213,7 @@ func (o DeleteImages) deleteTasks(items []v2alpha1.DeleteItem) ([]deleteTask, []
 				Origin:      img.ImageName,
 				Destination: cacheDestination,
 				Type:        img.Type,
-			}, cache: true})
+			}})
 		}
 	}
 	return tasks, allErrs
@@ -267,128 +252,6 @@ func dedupeExactDestinations(tasks []deleteTask) []deleteTask {
 	return out
 }
 
-// collapseSharedManifests schedules one deletion for each manifest in a repository.
-// Tag references are resolved against the registry that will be deleted. The origin
-// digest is not used: it describes where the image was mirrored from, not what the
-// destination tag points at now. A reference that already names a digest keeps that
-// digest, so two digests that share a tag are both deleted. A reference that cannot
-// be resolved is deleted as written, and the deletion reports the failure. An
-// unresolved tag is not matched to a manifest that was resolved earlier, so it can
-// still be attempted after that manifest was removed.
-func (o DeleteImages) collapseSharedManifests(tasks []deleteTask) []deleteTask {
-	scheduled := make(map[string]string, len(tasks))
-	out := make([]deleteTask, 0, len(tasks))
-	for _, task := range tasks {
-		original := task.schema.Destination
-		identity := o.manifestIdentity(&task)
-		if previous, ok := scheduled[identity]; ok {
-			o.Log.Info("%s addresses the same manifest as %s, which is already scheduled for deletion", original, previous)
-			continue
-		}
-		scheduled[identity] = task.schema.Destination
-		out = append(out, task)
-	}
-	return out
-}
-
-// manifestIdentity returns the registry, repository, and manifest digest for task.
-// When the reference is a tag and the registry can be read, task.Destination is
-// replaced by that digest so a later tag move cannot delete a different manifest.
-func (o DeleteImages) manifestIdentity(task *deleteTask) string {
-	spec, err := image.ParseRef(task.schema.Destination)
-	if err != nil {
-		return unresolvedIdentity(task)
-	}
-	dgst := spec.Algorithm + ":" + spec.Digest
-	if spec.Digest == "" {
-		resolved, err := o.destinationManifestDigest(task.schema.Destination, task.cache)
-		if err != nil || resolved == "" {
-			o.Log.Warn("could not read the manifest digest for %s (%v); deleting the original reference", task.schema.Destination, err)
-			return unresolvedIdentity(task)
-		}
-		dgst = resolved.String()
-	}
-	// The Docker transport rejects a reference that has both a tag and a digest.
-	// Schedule the digest alone so that form cannot fail and hide another deletion
-	// of the same manifest.
-	task.schema.Destination = spec.Transport + spec.Name + "@" + dgst
-	return taskLocation(task) + ":" + spec.Name + "@" + dgst
-}
-
-func unresolvedIdentity(task *deleteTask) string {
-	return "unresolved:" + taskLocation(task) + ":" + task.schema.Destination
-}
-
-func taskLocation(task *deleteTask) string {
-	if task.cache {
-		return "cache"
-	}
-	return "remote"
-}
-
-// destinationManifestDigest reads the manifest digest stored at ref.
-// Each lookup gets its own image timeout. One slow tag does not cancel the
-// lookups that follow, and it does not share their deadline.
-func (o DeleteImages) destinationManifestDigest(ref string, cache bool) (digest.Digest, error) {
-	ctx, cancel := o.commandContext()
-	defer cancel()
-	if o.resolveManifest != nil {
-		return o.resolveManifest(ctx, ref, cache)
-	}
-	if o.Opts.DestImage == nil {
-		return "", fmt.Errorf("destination system context is not configured")
-	}
-	sysCtx, err := o.Opts.DestImage.NewSystemContext()
-	if err != nil {
-		return "", fmt.Errorf("destination system context: %w", err)
-	}
-	if o.skipTLSVerify(ref, cache) {
-		sysCtx.DockerInsecureSkipTLSVerify = types.OptionalBoolTrue
-	}
-	var dgst digest.Digest
-	err = retry.IfNecessary(ctx, func() error {
-		var lookupErr error
-		dgst, lookupErr = lookupManifestDigest(ctx, sysCtx, ref)
-		return lookupErr
-	}, mirror.RetryOptionsFrom(&o.Opts))
-	if err != nil {
-		return "", fmt.Errorf("resolve manifest %s: %w", ref, err)
-	}
-	return dgst, nil
-}
-
-// skipTLSVerify reports whether ref should be read without certificate checks.
-// Cache deletions always skip verification. A remote reference skips it only when
-// its registry host is the local cache, not when that host appears elsewhere in the reference.
-func (o DeleteImages) skipTLSVerify(ref string, cache bool) bool {
-	if cache {
-		return true
-	}
-	if o.LocalStorageFQDN == "" {
-		return false
-	}
-	spec, err := image.ParseRef(ref)
-	return err == nil && spec.Domain == o.LocalStorageFQDN
-}
-
-// lookupManifestDigest asks the named registry for ref's digest. It does not follow
-// registries.conf pull mirrors: delete removes the manifest from this registry, so
-// the digest has to be the one stored there.
-func lookupManifestDigest(ctx context.Context, sysCtx *types.SystemContext, ref string) (digest.Digest, error) {
-	if err := mirror.ReexecIfNecessaryForImages(ref); err != nil {
-		return "", fmt.Errorf("prepare image lookup for %s: %w", ref, err)
-	}
-	srcRef, err := alltransports.ParseImageName(ref)
-	if err != nil {
-		return "", fmt.Errorf("parse destination %s: %w", ref, err)
-	}
-	dgst, err := docker.GetDigest(ctx, sysCtx, srcRef)
-	if err != nil {
-		return "", fmt.Errorf("read manifest digest %s: %w", ref, err)
-	}
-	return dgst, nil
-}
-
 func collectorSchemaFromTasks(tasks []deleteTask) v2alpha1.CollectorSchema {
 	schema := v2alpha1.CollectorSchema{AllImages: make([]v2alpha1.CopyImageSchema, 0, len(tasks))}
 	for _, task := range tasks {
@@ -409,13 +272,6 @@ func collectorSchemaFromTasks(tasks []deleteTask) v2alpha1.CollectorSchema {
 
 func (o DeleteImages) deletingFromRegistry() bool {
 	return o.Opts.Global != nil && !o.Opts.Global.DeleteGenerate && len(o.Opts.Global.DeleteDestination) > 0
-}
-
-func (o DeleteImages) commandContext() (context.Context, context.CancelFunc) {
-	if o.Opts.Global == nil {
-		return context.Background(), func() {}
-	}
-	return o.Opts.Global.CommandTimeoutContext()
 }
 
 // ReadDeleteMetaData - read the list of images to delete

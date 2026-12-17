@@ -77,7 +77,6 @@ func TestAllDeleteImages(t *testing.T) {
 	}
 
 	di := New(log, opts, &mockBatch{}, &mockBlobs{}, isc, &mockManifest{}, "/tmp", &mockSignatureHandler{})
-	disableRegistryLookup(di)
 
 	t.Run("Testing ReadDeleteData : should pass", func(t *testing.T) {
 		opts.Global.WorkingDir = consts.TestFolder
@@ -104,7 +103,6 @@ func TestAllDeleteImages(t *testing.T) {
 		opts.Global.WorkingDir = consts.TestFolder
 		opts.Global.ForceCacheDelete = true
 		deleteDI := New(log, opts, &mockBatch{}, &mockBlobs{}, v2alpha1.ImageSetConfiguration{}, &mockManifest{}, "/tmp", &mockSignatureHandler{})
-		disableRegistryLookup(deleteDI)
 		imgs, err := di.ReadDeleteMetaData()
 		if err != nil {
 			t.Fatal("should not fail")
@@ -571,7 +569,6 @@ func TestDeleteImagesWithTargetRepoAndTag(t *testing.T) {
 				optsCopy := opts
 				optsCopy.Global = &globalCopy
 				di := New(log, optsCopy, &mockBatch{capturedSchema: &captured}, &mockBlobs{}, cfg, &mockManifest{}, tempDir, &mockSignatureHandler{})
-				disableRegistryLookup(di)
 				deleteImageList := v2alpha1.DeleteImageList{
 					Items: []v2alpha1.DeleteItem{
 						{
@@ -632,7 +629,6 @@ func TestDeleteRegistryImagesForceCacheDeleteTagAndDigest(t *testing.T) {
 	var captured v2alpha1.CollectorSchema
 	mb := &mockBatch{capturedSchema: &captured}
 	di := New(log, opts, mb, &mockBlobs{}, v2alpha1.ImageSetConfiguration{}, &mockManifest{}, "/tmp", &mockSignatureHandler{})
-	disableRegistryLookup(di)
 
 	deleteImageList := v2alpha1.DeleteImageList{
 		Items: []v2alpha1.DeleteItem{
@@ -796,18 +792,6 @@ func TestWriteDeleteMetaDataDedupesSharedSignature(t *testing.T) {
 		otherRepo + "v1",
 		"docker://localhost:5000/myregistry/other/app:" + sigTag,
 	}, refs)
-}
-
-// disableRegistryLookup keeps Phase 2 from dialing a registry. These tests assert the
-// references passed to the worker, and a live registry would rewrite tags to digests.
-func disableRegistryLookup(images DeleteInterface) {
-	di, ok := images.(*DeleteImages)
-	if !ok {
-		return
-	}
-	di.resolveManifest = func(context.Context, string, bool) (digest.Digest, error) {
-		return "", fmt.Errorf("registry lookup disabled")
-	}
 }
 
 // mockBatch
