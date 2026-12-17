@@ -90,6 +90,18 @@ build:
 	go build $(GO_MOD_FLAGS) $(GO_BUILD_FLAGS) $(GO_LD_FLAGS) -o $(GO_BUILD_BINDIR) ./...
 .PHONY: build
 
+# release-build builds the CLI in release mode: binaries carry the version from
+# the VERSION file at the repository root instead of Git-derived metadata. It
+# re-invokes make because OS_GIT_VERSION is consumed at Makefile parse time
+# (the SOURCE_GIT_TAG mapping and the linker flags), so the inner build must
+# see it from the start. Development builds keep using `build`.
+release-build:
+	@version="$$(tr -d '[:space:]' < VERSION 2>/dev/null)" && \
+	printf '%s' "$$version" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$$' || \
+	{ echo "invalid or missing VERSION file: expected vX.Y.Z" >&2; exit 1; } && \
+	$(MAKE) --no-print-directory OS_GIT_VERSION="$$version" build
+.PHONY: release-build
+
 cross-build-linux-amd64:
 	+@CGO_ENABLED=$(CGO_ENABLED) GOOS=linux GOARCH=amd64 $(MAKE) --no-print-directory build GO_BUILD_BINDIR=$(GO_BUILD_BINDIR)/linux-amd64
 .PHONY: cross-build-linux-amd64

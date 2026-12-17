@@ -8,6 +8,10 @@
 # FIPS backend. GOTOOLCHAIN=local keeps the builder's Red Hat toolchain instead of
 # downloading a different Go toolchain. This recipe requires a native worker: each
 # stage fails before building if GOARCH differs from the worker's native architecture.
+#
+# The builder stages run `make release-build`, which reads the release version
+# from the VERSION file in the build context and links it into the binaries
+# through OS_GIT_VERSION, so no per-build arguments are required.
 
 # Stage 1: Build RHEL 8 binaries for the native architecture
 FROM registry.access.redhat.com/ubi8/go-toolset:1.26 AS builder_rhel8
@@ -19,7 +23,7 @@ RUN git config --global --add safe.directory /go/src/github.com/openshift/oc-mir
     if [ "${arch}" != "$(go env GOHOSTARCH)" ]; then \
       echo "native build required: GOARCH=${arch} differs from GOHOSTARCH=$(go env GOHOSTARCH)" >&2; exit 1; \
     fi && \
-    CGO_ENABLED=1 GOEXPERIMENT=strictfipsruntime GOTOOLCHAIN=local make build && \
+    CGO_ENABLED=1 GOEXPERIMENT=strictfipsruntime GOTOOLCHAIN=local make release-build && \
     mkdir -p /output && \
     tar -czf "/output/oc-mirror-rhel8-linux-${arch}.tar.gz" -C bin oc-mirror
 
@@ -33,7 +37,7 @@ RUN git config --global --add safe.directory /go/src/github.com/openshift/oc-mir
     if [ "${arch}" != "$(go env GOHOSTARCH)" ]; then \
       echo "native build required: GOARCH=${arch} differs from GOHOSTARCH=$(go env GOHOSTARCH)" >&2; exit 1; \
     fi && \
-    CGO_ENABLED=1 GOEXPERIMENT=strictfipsruntime GOTOOLCHAIN=local make build && \
+    CGO_ENABLED=1 GOEXPERIMENT=strictfipsruntime GOTOOLCHAIN=local make release-build && \
     mkdir -p /output && \
     tar -czf "/output/oc-mirror-rhel9-linux-${arch}.tar.gz" -C bin oc-mirror
 
@@ -46,11 +50,13 @@ RUN mkdir -p /releases/
 COPY --from=builder_rhel8 /output/ /releases/
 COPY --from=builder_rhel9 /output/ /releases/
 
-# Required EC Metadata Labels
+# Required EC Metadata Labels. The version label must stay aligned with the
+# VERSION file at the repository root, without the leading v, matching the bare
+# SemVer style of container labels; version bump PRs must update both together.
 LABEL vendor="Red Hat, Inc." \
       name="oc-mirror" \
       com.redhat.component="oc-mirror" \
-      version="1.0.0" \
+      version="2.1.0" \
       release="1" \
       summary="oc-mirror CLI tool" \
       description="OpenShift is a platform for developing, building, and deploying containerized applications." \

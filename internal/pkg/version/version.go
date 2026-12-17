@@ -14,15 +14,12 @@ import (
 	clog "github.com/openshift/oc-mirror/v2/internal/pkg/log"
 )
 
-// releaseVersion is shared by all version output until release versioning is redesigned.
-const releaseVersion = "v2.1.0"
-
 var (
 	// commitFromGit is a constant representing the source version that
 	// generated this build. It should be set during build via -ldflags.
 	commitFromGit string
-	// versionFromGit is retained for compatibility with existing build linker flags.
-	// Version output temporarily uses releaseVersion instead.
+	// versionFromGit is a constant representing the version tag that
+	// generated this build. It should be set during build via -ldflags.
 	versionFromGit = "v0.0.0-unknown"
 	// major version
 	majorFromGit string
@@ -142,7 +139,7 @@ func Get() Info {
 		Major:                majorFromGit,
 		Minor:                minorFromGit,
 		GitCommit:            commitFromGit,
-		GitVersion:           releaseVersion,
+		GitVersion:           versionFromGit,
 		GitTreeState:         gitTreeState,
 		BuildDate:            buildDate,
 		GoVersion:            runtime.Version(),
