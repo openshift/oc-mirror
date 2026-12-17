@@ -145,9 +145,9 @@ func (o *ChannelConcurrentBatch) Worker(ctx context.Context, collectorSchema v2a
 					default:
 						if !triggered {
 							triggered = true
-							timeoutCtx, _ := opts.Global.CommandTimeoutContext()
 
 							options := opts
+							options.AttemptTimeout = opts.Global.CommandTimeout
 							if img.Type.IsOperatorCatalog() && img.RebuiltTag != "" {
 								options.RemoveSignatures = true
 								options.PreserveDigests = false
@@ -162,14 +162,18 @@ func (o *ChannelConcurrentBatch) Worker(ctx context.Context, collectorSchema v2a
 								options.InstancePlatforms = strs
 							}
 
-							err = o.Mirror.Run(timeoutCtx, img.Source, img.Destination, mirror.Mode(opts.Function), &options) //nolint:contextcheck
+							// The worker context, not cancelCtx. cancel() after a release
+							// failure must stop new copies without aborting copies that
+							// are already running. Mirror.copy applies AttemptTimeout
+							// to each retry attempt of this call.
+							err = o.Mirror.Run(ctx, img.Source, img.Destination, mirror.Mode(opts.Function), &options) //nolint:contextcheck
 
 							// "no instances found for platform" is only emitted by the copy library
 							// for manifest lists when any requested platform is absent. Only a
 							// proven operand may retry with that platform removed; never remove
 							// the filter entirely, which would copy unrequested platforms.
 							if err != nil && len(options.InstancePlatforms) > 0 && strings.Contains(err.Error(), "no instances found for platform") {
-								result.platforms, result.skipped, err = o.retryOperandCopy(timeoutCtx, img, collectorSchema, options, err) //nolint:contextcheck
+								result.platforms, result.skipped, err = o.retryOperandCopy(ctx, img, collectorSchema, options, err) //nolint:contextcheck
 							}
 
 							switch {
@@ -199,10 +203,8 @@ func (o *ChannelConcurrentBatch) Worker(ctx context.Context, collectorSchema v2a
 
 	go runOverallProgress(overallProgress, cancelCtx, progressCh)
 
-	completed := 0
-collect:
-	for completed < len(collectorSchema.AllImages) {
-		res := <-results
+	aborted := false
+	for res := range results {
 		err := res.err
 		if res.skipped || len(res.platforms) > 0 {
 			if copiedImages.OperandPlatforms == nil {
@@ -230,16 +232,21 @@ collect:
 
 			logImageError(o.Log, &res.img, &opts)
 			if res.imgType.IsRelease() {
+				// Stop launching new copies, but keep draining results for
+				// copies that are already running or already buffered. Breaking
+				// here used to report those images as 0 copied.
 				cancel()
-				// Labelled: plain break would leave only the switch.
-				break collect
+				aborted = true
 			}
 		}
 
-		completed++
 		progressCh <- 1
 	}
 	close(progressCh)
+
+	if aborted {
+		o.Log.Warn(emoji.Warning + " release image copy failed; no further images were started. Results for copies already running were still collected")
+	}
 
 	p.Wait()
 

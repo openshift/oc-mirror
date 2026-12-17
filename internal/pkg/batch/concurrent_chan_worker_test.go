@@ -151,6 +151,110 @@ func TestOCPBUGS53455_RebuiltCatalogPreserveDigests(t *testing.T) {
 	}
 }
 
+func TestWorkerPassesParentContextAndAttemptTimeout(t *testing.T) {
+	log := clog.New("error")
+	global := &mirror.GlobalOptions{SecurePolicy: false, Quiet: false, CommandTimeout: 42 * time.Second}
+
+	_, sharedOpts := mirror.SharedImageFlags()
+	_, deprecatedTLSVerifyOpt := mirror.DeprecatedTLSVerifyFlags()
+	_, srcOpts := mirror.ImageSrcFlags(global, sharedOpts, deprecatedTLSVerifyOpt, "src-", "screds")
+	_, destOpts := mirror.ImageDestFlags(global, sharedOpts, deprecatedTLSVerifyOpt, "dest-", "dcreds")
+	_, retryOpts := mirror.RetryFlags()
+
+	var gotCtx context.Context
+	var gotOpts *mirror.CopyOptions
+	mirrorMock := new(MirrorMock)
+	mirrorMock.On("Run", mock.Anything, mock.Anything, mock.Anything, mock.Anything,
+		mock.MatchedBy(func(opts *mirror.CopyOptions) bool {
+			gotOpts = opts
+			return true
+		})).Run(func(args mock.Arguments) {
+		gotCtx = args.Get(0).(context.Context)
+	}).Return(nil)
+
+	opts := mirror.CopyOptions{
+		Global:              global,
+		DeprecatedTLSVerify: deprecatedTLSVerifyOpt,
+		SrcImage:            srcOpts,
+		DestImage:           destOpts,
+		RetryOpts:           retryOpts,
+		Destination:         consts.DockerProtocol + "nexus:8082",
+		Mode:                mirror.MirrorToMirror,
+		Function:            "copy",
+	}
+	image := consts.DockerProtocol + "registry/ns/image@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	schema := v2alpha1.CollectorSchema{
+		AllImages: []v2alpha1.CopyImageSchema{{
+			Source:      image,
+			Origin:      image,
+			Destination: consts.DockerProtocol + "nexus:8082/ns/image",
+			Type:        v2alpha1.TypeGeneric,
+		}},
+		TotalAdditionalImages: 1,
+	}
+
+	w := &ChannelConcurrentBatch{
+		Log:              log,
+		LogsDir:          t.TempDir(),
+		Mirror:           mirrorMock,
+		MaxGoroutines:    1,
+		SynchedTimeStamp: time.Now().Format("20060102_150405"),
+	}
+
+	_, err := w.Worker(context.Background(), schema, opts)
+	require.NoError(t, err)
+	mirrorMock.AssertExpectations(t)
+	require.NotNil(t, gotOpts)
+	assert.Equal(t, 42*time.Second, gotOpts.AttemptTimeout)
+	require.NotNil(t, gotCtx)
+	_, hasDeadline := gotCtx.Deadline()
+	assert.False(t, hasDeadline, "the worker passes the parent context; each copy attempt applies its own timeout")
+}
+
+func TestWorkerDrainsResultsAfterReleaseFailure(t *testing.T) {
+	log := clog.New("error")
+	opts := platformFilterOpts(t)
+
+	releaseRef := consts.DockerProtocol + "registry/ns/release@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	operatorRef := consts.DockerProtocol + "registry/ns/operator@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	additionalRef := consts.DockerProtocol + "registry/ns/additional@sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+
+	schema := v2alpha1.CollectorSchema{
+		AllImages: []v2alpha1.CopyImageSchema{
+			{Source: releaseRef, Origin: releaseRef, Destination: consts.DockerProtocol + "nexus:8082/release", Type: v2alpha1.TypeOCPRelease},
+			{Source: operatorRef, Origin: operatorRef, Destination: consts.DockerProtocol + "nexus:8082/operator", Type: v2alpha1.TypeOperatorRelatedImage},
+			{Source: additionalRef, Origin: additionalRef, Destination: consts.DockerProtocol + "nexus:8082/additional", Type: v2alpha1.TypeGeneric},
+		},
+		TotalReleaseImages:    1,
+		TotalOperatorImages:   1,
+		TotalAdditionalImages: 1,
+	}
+
+	mirrorMock := new(MirrorMock)
+	mirrorMock.On("Run", mock.Anything, releaseRef, mock.Anything, mock.Anything, mock.Anything).Return(errors.New("release copy failed"))
+	mirrorMock.On("Run", mock.Anything, operatorRef, mock.Anything, mock.Anything, mock.Anything).
+		Run(func(mock.Arguments) { time.Sleep(50 * time.Millisecond) }).Return(nil)
+	mirrorMock.On("Run", mock.Anything, additionalRef, mock.Anything, mock.Anything, mock.Anything).
+		Run(func(mock.Arguments) { time.Sleep(50 * time.Millisecond) }).Return(nil)
+
+	w := &ChannelConcurrentBatch{
+		Log:              log,
+		LogsDir:          t.TempDir(),
+		Mirror:           mirrorMock,
+		MaxGoroutines:    3,
+		SynchedTimeStamp: time.Now().Format("20060102_150405"),
+	}
+
+	copied, err := w.Worker(context.Background(), schema, opts)
+	require.Error(t, err)
+	mirrorMock.AssertExpectations(t)
+
+	assert.Zero(t, copied.TotalReleaseImages)
+	assert.Equal(t, 1, copied.TotalOperatorImages, "operator copies still running after the release failure must be counted")
+	assert.Equal(t, 1, copied.TotalAdditionalImages, "additional copies still running after the release failure must be counted")
+	assert.Len(t, copied.AllImages, 2)
+}
+
 // errNoMatchingPlatform is what the copy library returns for a manifest list
 // that has no instance for any of the requested platforms.
 var errNoMatchingPlatform = errors.New("preparing instances for copy: no instances found for platform linux/amd64")
