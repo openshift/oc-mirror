@@ -157,6 +157,23 @@ parsing, so it doesn't need to point at a real image.
       (`registry.example.com/foo/operand-missing-tag`)
 
 
+## test-catalog-empty-related-image
+
+Used to test OCPBUGS-159896: `opm` and OLM accept bundles with related images
+whose `image` is empty, for example when an operator leaves an optional
+`RELATED_IMAGE_*` variable unset. oc-mirror skips such entries with a warning
+and mirrors the rest of the bundle.
+
+### Contents
+ * Packages: foo
+ * Channels:
+    - foo: beta
+ * Bundles:
+    - foo.v0.1.0: written in full, it reuses the `foo-bundle-v0.1.0` image
+      and its operand, and has an extra related image, `optional-image`,
+      whose image is empty
+
+
 ## test-catalog-tag-digest-collision
 
 Reproduces the tag+digest cache collision (an operator's related images reference the

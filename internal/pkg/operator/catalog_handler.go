@@ -114,7 +114,7 @@ func (o CatalogHandler) getRelatedImagesFromCatalog(dc *declcfg.DeclarativeConfi
 	var errs []error
 	relatedImages := make(map[string][]v2alpha1.RelatedImage)
 	for _, bundle := range dc.Bundles {
-		ris, err := handleRelatedImages(bundle, bundle.Package, copyImageSchemaMap)
+		ris, err := o.handleRelatedImages(bundle, bundle.Package, copyImageSchemaMap)
 		if err != nil {
 			o.Log.Warn("%s SKIPPING bundle %s of operator %s", err.Error(), bundle.Name, bundle.Package)
 			errs = append(errs, err)
@@ -130,9 +130,18 @@ func (o CatalogHandler) getRelatedImagesFromCatalog(dc *declcfg.DeclarativeConfi
 	return relatedImages, errors.Join(errs...)
 }
 
-func handleRelatedImages(bundle declcfg.Bundle, operatorName string, copyImageSchemaMap *v2alpha1.CopyImageSchemaMap) ([]v2alpha1.RelatedImage, error) {
+// handleRelatedImages returns the related images of a bundle and records, for each of
+// them, the operator and the bundle that reference it.
+func (o CatalogHandler) handleRelatedImages(bundle declcfg.Bundle, operatorName string, copyImageSchemaMap *v2alpha1.CopyImageSchemaMap) ([]v2alpha1.RelatedImage, error) {
 	var relatedImages []v2alpha1.RelatedImage
 	for _, ri := range bundle.RelatedImages {
+		// OCPBUGS-159896: opm and OLM accept related images with an empty image, e.g. from an
+		// optional RELATED_IMAGE_* variable left unset. There is nothing to mirror for them,
+		// so skip them instead of rejecting the whole bundle.
+		if strings.TrimSpace(ri.Image) == "" {
+			o.Log.Warn("related image %q of bundle %s of operator %s has an empty image reference : SKIPPING", ri.Name, bundle.Name, operatorName)
+			continue
+		}
 		if strings.Contains(ri.Image, consts.OciProtocol) {
 			return relatedImages, fmt.Errorf("invalid image: %s 'oci' is not supported in operator catalogs", ri.Image)
 		}
