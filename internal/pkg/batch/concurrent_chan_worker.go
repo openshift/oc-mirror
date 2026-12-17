@@ -27,6 +27,7 @@ import (
 const (
 	skippingMsg              = "skipping operator bundle %s because one of its related images failed to mirror"
 	noMatchingPlatformReason = "no instance for the requested platform(s)"
+	releaseAbortedMsg        = "Release image failed while %s; stopped scheduling new images and collected results from images already started"
 
 	errMsgHeader = "%ssome errors occurred during the mirroring"
 	errMsg       = errMsgHeader + ".\n" +
@@ -199,10 +200,11 @@ func (o *ChannelConcurrentBatch) Worker(ctx context.Context, collectorSchema v2a
 
 	go runOverallProgress(overallProgress, cancelCtx, progressCh)
 
-	completed := 0
-collect:
-	for completed < len(collectorSchema.AllImages) {
-		res := <-results
+	// The producer closes results only after every started worker has returned,
+	// so this loop processes every result that was produced, including those of
+	// copies still running when a release failure stopped scheduling.
+	aborted := false
+	for res := range results {
 		err := res.err
 		if res.skipped || len(res.platforms) > 0 {
 			if copiedImages.OperandPlatforms == nil {
@@ -230,18 +232,22 @@ collect:
 
 			logImageError(o.Log, &res.img, &opts)
 			if res.imgType.IsRelease() {
+				// Stop scheduling new copies, but keep collecting results:
+				// copies already started still finish and must be counted.
 				cancel()
-				// Labelled: plain break would leave only the switch.
-				break collect
+				aborted = true
 			}
 		}
 
-		completed++
 		progressCh <- 1
 	}
 	close(progressCh)
 
 	p.Wait()
+
+	if aborted {
+		o.Log.Warn(emoji.Warning+"  "+releaseAbortedMsg, mirrorMsg)
+	}
 
 	logResults(o.Log, opts.Function, &copiedImages, &collectorSchema, skippedCount)
 
