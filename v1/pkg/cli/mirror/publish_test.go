@@ -1,6 +1,7 @@
 package mirror
 
 import (
+	"archive/tar"
 	"context"
 	"fmt"
 	"net/http/httptest"
@@ -236,6 +237,56 @@ func TestFindBlobRepo(t *testing.T) {
 				require.Equal(t, err.Error(), test.err)
 			} else {
 				require.Equal(t, test.expected, ref)
+			}
+		})
+	}
+}
+
+func TestUnarchive(t *testing.T) {
+	tests := []struct {
+		name      string
+		entryName string
+		err       string
+	}{
+		{
+			name:      "Valid/CatalogFile",
+			entryName: "catalogs/registry.com/ns/catalog/index.json",
+		},
+		{
+			name:      "Invalid/PathTraversal",
+			entryName: "catalogs/../../evil",
+			err:       "content filepath is tainted",
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			tmpDir := t.TempDir()
+			dest := filepath.Join(tmpDir, "a", "dest")
+			require.NoError(t, os.MkdirAll(dest, 0755))
+
+			archivePath := filepath.Join(tmpDir, "archive.tar")
+			f, err := os.Create(archivePath)
+			require.NoError(t, err)
+			tw := tar.NewWriter(f)
+			content := []byte("data")
+			require.NoError(t, tw.WriteHeader(&tar.Header{
+				Typeflag: tar.TypeReg,
+				Name:     test.entryName,
+				Mode:     0600,
+				Size:     int64(len(content)),
+			}))
+			_, err = tw.Write(content)
+			require.NoError(t, err)
+			require.NoError(t, tw.Close())
+			require.NoError(t, f.Close())
+
+			err = unarchive(archivePath, dest)
+			if len(test.err) != 0 {
+				require.ErrorContains(t, err, test.err)
+				require.NoFileExists(t, filepath.Join(dest, test.entryName))
+			} else {
+				require.NoError(t, err)
+				require.FileExists(t, filepath.Join(dest, test.entryName))
 			}
 		})
 	}
