@@ -7,7 +7,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"slices"
 	"sort"
 	"strings"
 
@@ -17,6 +16,7 @@ import (
 	"github.com/openshift/oc-mirror/v2/internal/pkg/consts"
 
 	"github.com/opencontainers/go-digest"
+	"go.podman.io/image/v5/transports/alltransports"
 
 	"github.com/openshift/oc-mirror/v2/internal/pkg/api/v2alpha1"
 	"github.com/openshift/oc-mirror/v2/internal/pkg/archive"
@@ -107,29 +107,39 @@ func (o DeleteImages) WriteDeleteMetaData(ctx context.Context, images []v2alpha1
 	return nil
 }
 
-// processDeleteItems processes the list of images and returns delete items
+// processDeleteItems processes the list of images and returns delete items.
+// Identical image destinations are kept once, and a signature tag shared by several
+// images is kept once. Those two sets are separate: an image is not dropped because
+// its destination equals a signature tag already written. Different tags are kept.
+// Phase 2 deletes each of them, and a manifest that is already gone succeeds.
 func (o DeleteImages) processDeleteItems(ctx context.Context, images []v2alpha1.CopyImageSchema) []v2alpha1.DeleteItem {
-	duplicates := []string{}
+	seenImages := make(map[string]struct{}, len(images))
+	seenSigs := make(map[string]struct{}, len(images))
 	items := make([]v2alpha1.DeleteItem, 0, len(images)*2)
 	for _, img := range images {
-		if slices.Contains(duplicates, img.Destination) {
+		if _, ok := seenImages[img.Destination]; ok {
 			o.Log.Debug("duplicate image found %s", img.Destination)
 			continue
 		}
-		duplicates = append(duplicates, img.Destination)
-		item := v2alpha1.DeleteItem{
+		seenImages[img.Destination] = struct{}{}
+		items = append(items, v2alpha1.DeleteItem{
 			ImageName:      img.Origin,
 			ImageReference: img.Destination,
 			Type:           img.Type,
-		}
-		items = append(items, item)
+		})
 
 		if img.Type.IsOperatorCatalog() || img.Type == v2alpha1.TypeCincinnatiGraph {
 			continue
 		}
 
-		sigs := o.sigDeleteItems(ctx, img)
-		items = append(items, sigs...)
+		for _, sig := range o.sigDeleteItems(ctx, img) {
+			if _, ok := seenSigs[sig.ImageReference]; ok {
+				o.Log.Debug("duplicate signature found %s", sig.ImageReference)
+				continue
+			}
+			seenSigs[sig.ImageReference] = struct{}{}
+			items = append(items, sig)
+		}
 	}
 	return items
 }
@@ -137,15 +147,31 @@ func (o DeleteImages) processDeleteItems(ctx context.Context, images []v2alpha1.
 // DeleteRegistryImages - deletes both remote and local registries
 func (o DeleteImages) DeleteRegistryImages(deleteImageList v2alpha1.DeleteImageList) error {
 	o.Log.Debug("deleting images from remote registry")
-	collectorSchema := v2alpha1.CollectorSchema{AllImages: []v2alpha1.CopyImageSchema{}}
+	tasks, allErrs := o.deleteTasks(deleteImageList.Items)
+	tasks = dedupeExactDestinations(tasks)
 
-	increment := 1
-	if o.Opts.Global.ForceCacheDelete {
-		increment = 2
+	o.Opts.Stdout = io.Discard
+	if o.deletingFromRegistry() {
+		if _, err := o.Batch.Worker(context.Background(), collectorSchemaFromTasks(tasks), o.Opts); err != nil {
+			o.Log.Warn("error during registry deletion: %v", err)
+			allErrs = append(allErrs, err)
+		}
 	}
 
-	allErrs := []error{}
-	for _, img := range deleteImageList.Items {
+	return errors.Join(allErrs...)
+}
+
+// deleteTask is one deletion handed to the batch worker.
+type deleteTask struct {
+	schema v2alpha1.CopyImageSchema
+}
+
+// deleteTasks validates each planned reference and builds the remote deletion plus,
+// when requested, its cache deletion. Invalid rows are reported and skipped.
+func (o DeleteImages) deleteTasks(items []v2alpha1.DeleteItem) ([]deleteTask, []error) {
+	tasks := make([]deleteTask, 0, len(items)*2)
+	var allErrs []error
+	for _, img := range items {
 		// OCPBUGS-43489
 		// Verify that the "delete" destination is set correctly
 		// It does not hurt to check each entry :)
@@ -173,60 +199,104 @@ func (o DeleteImages) DeleteRegistryImages(deleteImageList v2alpha1.DeleteImageL
 			allErrs = append(allErrs, fmt.Errorf("delete destination %s does not match values found in the delete-images yaml file (expected prefix %s/, got %s)", o.Opts.Global.DeleteDestination, deleteDestBase, imgSpecRef.Name))
 			continue
 		}
-		cis := v2alpha1.CopyImageSchema{
-			Origin:      img.ImageName,
-			Destination: img.ImageReference,
-			Type:        img.Type,
+		destination, err := scheduledDestination(img.ImageReference, imgSpecRef)
+		if err != nil {
+			allErrs = append(allErrs, err)
+			continue
 		}
-		o.Log.Debug("deleting images %v", cis.Destination)
-		collectorSchema.AllImages = append(collectorSchema.AllImages, cis)
+		task := deleteTask{schema: v2alpha1.CopyImageSchema{
+			Origin:      img.ImageName,
+			Destination: destination,
+			Type:        img.Type,
+		}}
+		o.Log.Debug("deleting images %v", task.schema.Destination)
+		tasks = append(tasks, task)
 
 		if o.Opts.Global.ForceCacheDelete {
-			cacheDestination := img.ImageReference
-			// OCPBUGS-105878 - tag+digest images are cached under the digest key, not the
-			// human tag at the destination; rebuild it from the validated reference.
-			if originSpec.IsImageByTagAndDigest() {
-				cacheDestination = fmt.Sprintf("%s%s:%s", imgSpecRef.Transport, imgSpecRef.Name, originSpec.CacheTag())
-			}
-			cacheDestination = strings.ReplaceAll(cacheDestination, o.Opts.Global.DeleteDestination, consts.DockerProtocol+o.LocalStorageFQDN)
-			// The cache keeps release images in the default repositories, even when
-			// platform target repositories were used at the destination.
-			if img.Type == v2alpha1.TypeOCPRelease {
-				cacheDestination = consts.DockerProtocol + o.LocalStorageFQDN + "/" + releaseImagePathComponents + ":" + imgSpecRef.Tag
-			}
-			if img.Type == v2alpha1.TypeOCPReleaseContent {
-				cacheDestination = consts.DockerProtocol + o.LocalStorageFQDN + "/" + releaseContentPathComponents + ":" + imgSpecRef.Tag
-			}
-			cis := v2alpha1.CopyImageSchema{
+			cacheDestination := cacheDestinationFor(img, originSpec, imgSpecRef, o.Opts.Global.DeleteDestination, o.LocalStorageFQDN)
+			o.Log.Debug("deleting images local cache %v", cacheDestination)
+			tasks = append(tasks, deleteTask{schema: v2alpha1.CopyImageSchema{
 				Origin:      img.ImageName,
 				Destination: cacheDestination,
 				Type:        img.Type,
-			}
-			o.Log.Debug("deleting images local cache %v", cis.Destination)
-			collectorSchema.AllImages = append(collectorSchema.AllImages, cis)
+			}})
 		}
+	}
+	return tasks, allErrs
+}
 
+// scheduledDestination rewrites a reference that names both a tag and a digest
+// to the digest alone. The Docker transport rejects the combined form. The
+// digest text has to be the whole suffix, so a trailing extra fragment is
+// reported instead of being deleted.
+func scheduledDestination(ref string, spec image.ImageSpec) (string, error) {
+	if spec.Tag == "" || spec.Digest == "" {
+		return ref, nil
+	}
+	token := spec.Algorithm + ":" + spec.Digest
+	if !strings.HasSuffix(spec.Reference, "@"+token) {
+		return "", fmt.Errorf("invalid digest reference %q", ref)
+	}
+	normalized := spec.Transport + spec.Name + "@" + token
+	if _, err := alltransports.ParseImageName(normalized); err != nil {
+		return "", fmt.Errorf("invalid digest reference %q: %w", ref, err)
+	}
+	return normalized, nil
+}
+
+// cacheDestinationFor is the local-cache reference for a validated delete item.
+func cacheDestinationFor(img v2alpha1.DeleteItem, originSpec, imgSpecRef image.ImageSpec, deleteDestination, localStorageFQDN string) string {
+	cacheDestination := img.ImageReference
+	// OCPBUGS-105878 - tag+digest images are cached under the digest key, not the
+	// human tag at the destination; rebuild it from the validated reference.
+	if originSpec.IsImageByTagAndDigest() {
+		cacheDestination = fmt.Sprintf("%s%s:%s", imgSpecRef.Transport, imgSpecRef.Name, originSpec.CacheTag())
+	}
+	cacheDestination = strings.ReplaceAll(cacheDestination, deleteDestination, consts.DockerProtocol+localStorageFQDN)
+	// The cache keeps release images in the default repositories, even when
+	// platform target repositories were used at the destination.
+	if img.Type == v2alpha1.TypeOCPRelease {
+		cacheDestination = consts.DockerProtocol + localStorageFQDN + "/" + releaseImagePathComponents + ":" + imgSpecRef.Tag
+	}
+	if img.Type == v2alpha1.TypeOCPReleaseContent {
+		cacheDestination = consts.DockerProtocol + localStorageFQDN + "/" + releaseContentPathComponents + ":" + imgSpecRef.Tag
+	}
+	return cacheDestination
+}
+
+func dedupeExactDestinations(tasks []deleteTask) []deleteTask {
+	seen := make(map[string]struct{}, len(tasks))
+	out := make([]deleteTask, 0, len(tasks))
+	for _, task := range tasks {
+		if _, ok := seen[task.schema.Destination]; ok {
+			continue
+		}
+		seen[task.schema.Destination] = struct{}{}
+		out = append(out, task)
+	}
+	return out
+}
+
+func collectorSchemaFromTasks(tasks []deleteTask) v2alpha1.CollectorSchema {
+	schema := v2alpha1.CollectorSchema{AllImages: make([]v2alpha1.CopyImageSchema, 0, len(tasks))}
+	for _, task := range tasks {
+		schema.AllImages = append(schema.AllImages, task.schema)
 		switch {
-		case img.Type.IsRelease():
-			collectorSchema.TotalReleaseImages += increment
-		case img.Type.IsOperator():
-			collectorSchema.TotalOperatorImages += increment
-		case img.Type.IsAdditionalImage():
-			collectorSchema.TotalAdditionalImages += increment
-		case img.Type.IsHelmImage():
-			collectorSchema.TotalHelmImages += increment
+		case task.schema.Type.IsRelease():
+			schema.TotalReleaseImages++
+		case task.schema.Type.IsOperator():
+			schema.TotalOperatorImages++
+		case task.schema.Type.IsAdditionalImage():
+			schema.TotalAdditionalImages++
+		case task.schema.Type.IsHelmImage():
+			schema.TotalHelmImages++
 		}
 	}
+	return schema
+}
 
-	o.Opts.Stdout = io.Discard
-	if !o.Opts.Global.DeleteGenerate && len(o.Opts.Global.DeleteDestination) > 0 {
-		if _, err := o.Batch.Worker(context.Background(), collectorSchema, o.Opts); err != nil {
-			o.Log.Warn("error during registry deletion: %v", err)
-			allErrs = append(allErrs, err)
-		}
-	}
-
-	return errors.Join(allErrs...)
+func (o DeleteImages) deletingFromRegistry() bool {
+	return o.Opts.Global != nil && !o.Opts.Global.DeleteGenerate && len(o.Opts.Global.DeleteDestination) > 0
 }
 
 // ReadDeleteMetaData - read the list of images to delete

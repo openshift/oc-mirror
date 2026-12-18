@@ -17,6 +17,7 @@ import (
 	"github.com/openshift/oc-mirror/v2/internal/pkg/consts"
 
 	"github.com/openshift/oc-mirror/v2/internal/pkg/api/v2alpha1"
+	"github.com/openshift/oc-mirror/v2/internal/pkg/image"
 	clog "github.com/openshift/oc-mirror/v2/internal/pkg/log"
 	mirror "github.com/openshift/oc-mirror/v2/internal/pkg/mirror"
 )
@@ -421,6 +422,24 @@ func TestDeleteImagesWithTargetRepoAndTag(t *testing.T) {
 			expectedItemCount: 1,
 		},
 		{
+			name: "same repository different tags stay in the plan",
+			cpImages: []v2alpha1.CopyImageSchema{
+				{
+					Source:      "docker://registry.example.com/ocp@sha256:" + strings.Repeat("a", 64),
+					Destination: "docker://localhost:5000/myregistry/openshift/release:4.21.29-comp-a",
+					Origin:      "registry.example.com/ocp@sha256:" + strings.Repeat("a", 64),
+					Type:        v2alpha1.TypeOCPReleaseContent,
+				},
+				{
+					Source:      "docker://registry.example.com/ocp@sha256:" + strings.Repeat("a", 64),
+					Destination: "docker://localhost:5000/myregistry/openshift/release:4.21.36-comp-b",
+					Origin:      "registry.example.com/ocp@sha256:" + strings.Repeat("a", 64),
+					Type:        v2alpha1.TypeOCPReleaseContent,
+				},
+			},
+			expectedItemCount: 2,
+		},
+		{
 			name: "same origin with different targets should not be deduped",
 			cpImages: []v2alpha1.CopyImageSchema{
 				{
@@ -579,6 +598,29 @@ func TestDeleteImagesWithTargetRepoAndTag(t *testing.T) {
 
 // OCPBUGS-105878: for a tag+digest image, --force-cache-delete must target the cache
 // under the digest key, while the remote deletion keeps the human tag.
+func TestScheduledDestination(t *testing.T) {
+	const hex = "44d75007b39e0e1bbf1bcfd0721245add54c54c3f83903f8926fb4bef6827aa2"
+	combined := "docker://localhost:5000/myregistry/testns/repo:v1@sha256:" + hex
+	spec, err := image.ParseRef(combined)
+	require.NoError(t, err)
+	got, err := scheduledDestination(combined, spec)
+	require.NoError(t, err)
+	require.Equal(t, "docker://localhost:5000/myregistry/testns/repo@sha256:"+hex, got)
+
+	tagOnly := "docker://localhost:5000/myregistry/testns/repo:v1"
+	spec, err = image.ParseRef(tagOnly)
+	require.NoError(t, err)
+	got, err = scheduledDestination(tagOnly, spec)
+	require.NoError(t, err)
+	require.Equal(t, tagOnly, got)
+
+	junk := combined + "@extra"
+	spec, err = image.ParseRef(junk)
+	require.NoError(t, err)
+	_, err = scheduledDestination(junk, spec)
+	require.Error(t, err)
+}
+
 func TestDeleteRegistryImagesForceCacheDeleteTagAndDigest(t *testing.T) {
 	log := clog.New("trace")
 
@@ -721,6 +763,59 @@ func TestDeleteRegistryImagesForceCacheDeleteReferences(t *testing.T) {
 			assert.Equal(t, 2, captured.TotalAdditionalImages)
 		})
 	}
+}
+
+func TestWriteDeleteMetaDataDedupesSharedSignature(t *testing.T) {
+	const sigTag = "sha256-c8636a92b5665988f030ed0948225276fea7428f2fe1f227142c988dc409a515.sig"
+	repo := "docker://localhost:5000/myregistry/openshift/release:"
+	otherRepo := "docker://localhost:5000/myregistry/other/app:"
+
+	di := &DeleteImages{
+		Log: clog.New("trace"),
+		Opts: mirror.CopyOptions{
+			Global: &mirror.GlobalOptions{
+				WorkingDir:       t.TempDir(),
+				DeleteSignatures: true,
+			},
+		},
+		SigHandler: &mockSignatureHandler{},
+	}
+	images := []v2alpha1.CopyImageSchema{
+		{
+			Source:      "docker://registry.example.com/ocp@sha256:" + strings.Repeat("a", 64),
+			Destination: repo + "4.21.29-comp-a",
+			Origin:      "registry.example.com/ocp@sha256:" + strings.Repeat("a", 64),
+			Type:        v2alpha1.TypeOCPReleaseContent,
+		},
+		{
+			Source:      "docker://registry.example.com/ocp@sha256:" + strings.Repeat("a", 64),
+			Destination: repo + "4.21.36-comp-b",
+			Origin:      "registry.example.com/ocp@sha256:" + strings.Repeat("a", 64),
+			Type:        v2alpha1.TypeOCPReleaseContent,
+		},
+		{
+			Source:      "docker://registry.example.com/ocp@sha256:" + strings.Repeat("b", 64),
+			Destination: otherRepo + "v1",
+			Origin:      "registry.example.com/ocp@sha256:" + strings.Repeat("b", 64),
+			Type:        v2alpha1.TypeOCPReleaseContent,
+		},
+	}
+
+	require.NoError(t, di.WriteDeleteMetaData(context.Background(), images))
+	data, err := di.ReadDeleteMetaData()
+	require.NoError(t, err)
+
+	refs := make([]string, 0, len(data.Items))
+	for _, item := range data.Items {
+		refs = append(refs, item.ImageReference)
+	}
+	require.ElementsMatch(t, []string{
+		repo + "4.21.29-comp-a",
+		repo + "4.21.36-comp-b",
+		"docker://localhost:5000/myregistry/openshift/release:" + sigTag,
+		otherRepo + "v1",
+		"docker://localhost:5000/myregistry/other/app:" + sigTag,
+	}, refs)
 }
 
 // mockBatch

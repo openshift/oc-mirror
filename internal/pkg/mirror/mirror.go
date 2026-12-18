@@ -593,12 +593,18 @@ func (o *Mirror) delete(ctx context.Context, image string, opts *CopyOptions) er
 	// (missing images, unsupported transports, local cleanup errors); a
 	// digest-pinned delete that retries only before the destructive call
 	// is tracked as a follow-up.
+	var prior error
 	return retry.IfNecessary(ctx, func() error {
 		err := imageRef.DeleteImage(ctx, sysCtx)
-		if err != nil {
-			return err
-		}
-		return nil
+		// A manifest that is already gone is the result delete was asked for.
+		// Release tags in one repository can name that manifest, and the registry
+		// drops every tag when the manifest is removed, so a later tag returns
+		// the same result as a tag that was never there. A retry after this call
+		// already removed the manifest keeps the earlier error, so a signature
+		// cleanup failure is not replaced by success.
+		decided, next := classifyDeleteAttempt(err, prior)
+		prior = next
+		return decided
 	}, deleteRetryOptionsFrom(opts))
 }
 
@@ -611,6 +617,32 @@ func deleteRetryOptionsFrom(opts *CopyOptions) *retry.Options {
 		ro = *opts.RetryOpts
 	}
 	return &ro
+}
+
+// classifyDeleteAttempt is one try of delete(). prior is the error from an
+// earlier try that did not find the manifest already gone.
+func classifyDeleteAttempt(err, prior error) (error, error) {
+	if err == nil || (manifestAbsent(err) && prior == nil) {
+		return nil, prior
+	}
+	if manifestAbsent(err) {
+		return prior, prior
+	}
+	return err, err
+}
+
+// manifestAbsent reports the registry response for a manifest that is not there.
+// The GET inside containers/image turns HTTP 404 into a fixed sentence. A DELETE
+// that loses a race returns the distribution MANIFEST_UNKNOWN code.
+func manifestAbsent(err error) bool {
+	if err == nil {
+		return false
+	}
+	var regErr errcode.Error
+	if errors.As(err, &regErr) {
+		return regErr.Code == errcodev2.ErrorCodeManifestUnknown
+	}
+	return strings.Contains(err.Error(), "Image may not exist or is not stored with a v2 Schema in a v2 registry")
 }
 
 // determinePlatformSelection determines the image list selection and platform filters

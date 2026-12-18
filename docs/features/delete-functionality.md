@@ -160,6 +160,12 @@ If by accident the local cache is deleted, untar all the relevant <work-director
 If the remote registry is also deleted by accident, re-run the oc-mirror command using the --from flag (disk to mirror mode, it will use the contents of all the relevant .tar.gz files), this will ensure your remote registry is back to the original state.
 
 
+### Shared manifests
+
+Release components from different versions are stored as different tags in one repository, and those tags can point at the same manifest. `delete --generate` keeps every selected tag, and it keeps a signature tag once when several images share it. Phase 2 deletes each reference. A manifest that is already gone is a successful delete, so a later tag of that manifest does not fail the command. A tag that was never in the registry succeeds for the same reason.
+
+The same digest in another repository is a separate deletion. Deleting a manifest removes every tag that points at it, including a tag from a release that was meant to be kept.
+
 ### Conclusion
 
 This is still tech preview so feedback is welcome.
