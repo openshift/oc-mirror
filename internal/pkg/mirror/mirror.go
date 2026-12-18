@@ -224,11 +224,24 @@ func (o *Mirror) copy(ctx context.Context, src, dest string, opts *CopyOptions) 
 // across all images and must not be mutated.
 func retryOptionsFrom(opts *CopyOptions) *retry.Options {
 	var ro retry.Options
-	if opts.RetryOpts != nil {
+	if opts != nil && opts.RetryOpts != nil {
 		ro = *opts.RetryOpts
+	}
+	// An explicit --retry-times replaces the classifier. The integer on the
+	// flag is the budget (5 when the flag is omitted, 20 when the operator
+	// asked for 20). context.Canceled still stops the process.
+	if opts != nil && opts.RetryAllErrors {
+		ro.IsErrorRetryable = retryEveryError
+		return &ro
 	}
 	ro.IsErrorRetryable = IsErrorRetryable
 	return &ro
+}
+
+// retryEveryError honors an explicit --retry-times. The retry loop also
+// returns when the context is done, so a canceled parent still wins.
+func retryEveryError(err error) bool {
+	return err != nil && !errors.Is(err, context.Canceled)
 }
 
 // IsErrorRetryable is a custom implementation that extends

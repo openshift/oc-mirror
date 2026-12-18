@@ -236,7 +236,7 @@ oc-mirror --v2 list operators --catalog=registry.redhat.io/redhat/redhat-operato
   -p, --port uint16                    HTTP port used by oc-mirror's local storage instance (default 55000)
       --registries.d DIR               use registry configuration files in DIR (e.g. for container signature storage)
       --retry-delay duration           delay between retries (default 0 uses exponential backoff, set value uses constant delay)
-      --retry-times int                the number of times to possibly retry (default 5)
+      --retry-times int                number of times to retry an image copy. When set explicitly, every error is retried except context.Canceled. When omitted, the default of 5 keeps the built-in classification of which errors are retryable (default 5)
       --src-tls-verify                 require HTTPS and verify certificates when talking to the container registry or daemon (default true)
       --workspace string               oc-mirror workspace where resources and internal artifacts are generated
   -v, --version                        version for oc-mirror
