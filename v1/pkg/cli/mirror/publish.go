@@ -518,9 +518,12 @@ func unarchive(archivePath, dest string) error {
 		if header.Typeflag == tar.TypeReg {
 			if strings.HasPrefix(header.Name, config.CatalogsDir) {
 				fmt.Println(header.Name)
-				fpath := filepath.Join(dest, header.Name)
+				fpath, err := sanitizeArchivePath(dest, header.Name)
+				if err != nil {
+					return err
+				}
 
-				err := os.MkdirAll(filepath.Dir(fpath), 0755)
+				err = os.MkdirAll(filepath.Dir(fpath), 0755)
 				if err != nil {
 					return fmt.Errorf("%s: making directory for file: %v", fpath, err)
 				}
