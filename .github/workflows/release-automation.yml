@@ -1,0 +1,298 @@
+# Release automation, reactive to a pushed vX.Y.Z tag on main.
+#
+# The tag is the post-promotion record of a release decision (pushed by
+# the Konflux release pipeline on promotion once that is available, or by
+# a maintainer in the meantime); this workflow never creates or moves
+# tags, it only reacts to them. It performs the mechanical follow-up:
+#
+#   release job:
+#     - guards: the tag is strict vX.Y.Z SemVer, the tagged commit is on
+#       main, and the VERSION file at that commit equals the tag
+#     - creates the GitHub release with GitHub-generated notes between
+#       the previous strict-SemVer tag on main and this one
+#
+#   bump job:
+#     - opens (or retargets) a single rolling PR that raises VERSION and
+#       the container image version label to vX.Y.(Z+1), so unreleased
+#       builds do not reuse a released version string; a maintainer can
+#       edit the PR for a minor or major bump instead
+#
+# Every step is idempotent: re-running the workflow for the same tag
+# resumes at the first incomplete step instead of failing, and a rerun
+# never touches the bump branch or PR when an open bump PR for the
+# computed next version already exists, so maintainer edits are
+# preserved. The bump PR is created with RELEASE_AUTOMATION_TOKEN when that secret exists,
+# because PRs created with the repository's default GITHUB_TOKEN do not
+# trigger GitHub Actions workflows; without the secret the workflow
+# still works, only Actions-based CI on the bump PR is suppressed.
+
+name: Release automation
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    permissions:
+      # Creating the GitHub release and checking for an existing one.
+      contents: write
+    env:
+      TAG: ${{ github.ref_name }}
+    steps:
+      - name: Check out the tagged commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          # Full history: the on-main guard and the previous-tag
+          # discovery need the complete commit graph.
+          fetch-depth: 0
+
+      - name: Guard - the tag is strict vX.Y.Z SemVer
+        run: |
+          set -euo pipefail
+          if ! printf '%s' "${TAG}" | grep -Eq '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'; then
+            echo "::error::tag ${TAG} is not strict vX.Y.Z SemVer; refusing to cut a release"
+            exit 1
+          fi
+
+      - name: Guard - the tagged commit is on main
+        run: |
+          set -euo pipefail
+          if ! git merge-base --is-ancestor "${GITHUB_SHA}" origin/main; then
+            echo "::error::commit ${GITHUB_SHA} (tag ${TAG}) is not on main; refusing to cut a release"
+            exit 1
+          fi
+
+      - name: Guard - VERSION at the tagged commit equals the tag
+        run: |
+          set -euo pipefail
+          version="$(tr -d '[:space:]' < VERSION)"
+          if [ "${version}" != "${TAG}" ]; then
+            echo "::error::VERSION at tag ${TAG} is \"${version}\", expected \"${TAG}\"; refusing to cut a release"
+            exit 1
+          fi
+
+      - name: Find the previous strict-SemVer tag on main
+        id: previous
+        run: |
+          set -euo pipefail
+          previous="$(git tag --list 'v[0-9]*' --merged "${GITHUB_SHA}" \
+            | grep -E '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' \
+            | grep -vxF "${TAG}" \
+            | sort -V | tail -n 1 || true)"
+          echo "previous_tag=${previous}" >> "${GITHUB_OUTPUT}"
+          echo "Previous strict-SemVer tag on main: ${previous:-none}"
+
+      - name: Create the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PREVIOUS_TAG: ${{ steps.previous.outputs.previous_tag }}
+        run: |
+          set -euo pipefail
+          if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            echo "Release ${TAG} already exists; nothing to do."
+            exit 0
+          fi
+          notes=(--generate-notes)
+          if [ -n "${PREVIOUS_TAG}" ]; then
+            notes+=(--notes-start-tag "${PREVIOUS_TAG}")
+          fi
+          # Mark the release as Latest only when this tag is the highest
+          # strict-SemVer tag on main, so a delayed run for an older tag
+          # cannot demote a newer release and an off-main tag cannot
+          # suppress a valid one. Refresh tags and main first so the
+          # decision uses the repository's current state rather than the
+          # checkout snapshot; a small window between this fetch and the
+          # release creation still remains.
+          git fetch --quiet --tags origin "+refs/heads/main:refs/remotes/origin/main"
+          highest_tag="$(git tag --list 'v*' --merged origin/main \
+            | grep -E '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' \
+            | sort -V | tail -n 1)"
+          latest=(--latest=false)
+          if [ "${TAG}" = "${highest_tag}" ]; then
+            latest=(--latest)
+          fi
+          gh release create "${TAG}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --verify-tag \
+            --title "${TAG}" \
+            "${latest[@]}" \
+            "${notes[@]}"
+
+  bump:
+    needs: release
+    runs-on: ubuntu-24.04
+    permissions:
+      # Pushing the bump branch and opening/updating the bump PR with the
+      # fallback GITHUB_TOKEN; a stored RELEASE_AUTOMATION_TOKEN brings
+      # its own permissions.
+      contents: write
+      pull-requests: write
+    concurrency:
+      # The bump branch and PR are shared state across tags; serialize
+      # all bump runs so concurrent tags cannot interleave force-pushes.
+      # queue: max keeps every pending bump job queued: in the default
+      # mode a newly queued run displaces the pending one, so a delayed
+      # older tag could cancel the pending bump of a newer tag and then
+      # no-op, losing the newer bump entirely.
+      group: release-bump
+      cancel-in-progress: false
+      queue: max
+    env:
+      TAG: ${{ github.ref_name }}
+      # PRs created with the repository's GITHUB_TOKEN do not trigger
+      # GitHub Actions workflows; storing a PAT or GitHub App token in
+      # RELEASE_AUTOMATION_TOKEN lets CI run on the bump PR.
+      PR_TOKEN: ${{ secrets.RELEASE_AUTOMATION_TOKEN || github.token }}
+      BUMP_BRANCH: automation/version-bump
+    steps:
+      - name: Compute the next z-stream version
+        id: next
+        run: |
+          set -euo pipefail
+          v="${TAG#v}"
+          major="${v%%.*}"
+          minor="${v#*.}"; minor="${minor%%.*}"
+          patch="${v##*.}"
+          next="v${major}.${minor}.$((patch + 1))"
+          {
+            echo "next=${next}"
+            echo "next_bare=${next#v}"
+          } >> "${GITHUB_OUTPUT}"
+          echo "Next z-stream version: ${next}"
+
+      - name: Check out the default branch
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          # The design is main-only; the bump applies on top of current
+          # main, not on top of the tagged commit.
+          ref: main
+          # The bump branch is pushed with PR_TOKEN below, not with the
+          # checkout token.
+          persist-credentials: false
+
+      - name: Guard - main still carries the released version
+        run: |
+          set -euo pipefail
+          version="$(tr -d '[:space:]' < VERSION)"
+          if [ "${version}" != "${TAG}" ]; then
+            echo "::notice::main carries VERSION \"${version}\" instead of \"${TAG}\"; the next version was already chosen; skipping the bump PR"
+            echo "skip_bump=true" >> "${GITHUB_ENV}"
+          fi
+
+      - name: Find an existing open bump PR
+        if: env.skip_bump != 'true'
+        env:
+          GH_TOKEN: ${{ env.PR_TOKEN }}
+          NEXT: ${{ steps.next.outputs.next }}
+        run: |
+          set -euo pipefail
+          # Only an open PR counts: after a bump PR merges, its branch and
+          # PR must not be reused, and a merged PR must not be mistaken
+          # for a live one. Only same-repo PRs count: a fork PR whose
+          # branch happens to share the bump branch name must never be
+          # mistaken for the automation's PR.
+          pr_number="$(gh pr list \
+            --repo "${GITHUB_REPOSITORY}" \
+            --head "${BUMP_BRANCH}" \
+            --base main \
+            --state open \
+            --json number,isCrossRepository \
+            --jq '[.[] | select(.isCrossRepository == false)][0].number // empty')"
+          if [ -z "${pr_number}" ]; then
+            echo "No open bump PR; a new one will be created."
+            exit 0
+          fi
+          pr_title="$(gh pr view "${pr_number}" --repo "${GITHUB_REPOSITORY}" --json title --jq .title)"
+          if [ "${pr_title}" = "Bump the release version to ${NEXT}" ]; then
+            echo "The open bump PR #${pr_number} already targets ${NEXT}; leaving the PR and its branch untouched so maintainer edits are preserved."
+            echo "skip_bump=true" >> "${GITHUB_ENV}"
+          else
+            echo "The open bump PR #${pr_number} targets an older next version; it will be retargeted to ${NEXT}."
+            echo "retarget_pr=${pr_number}" >> "${GITHUB_ENV}"
+          fi
+
+      - name: Bump VERSION and the container image version label
+        if: env.skip_bump != 'true'
+        env:
+          NEXT: ${{ steps.next.outputs.next }}
+          NEXT_BARE: ${{ steps.next.outputs.next_bare }}
+        run: |
+          set -euo pipefail
+          printf '%s\n' "${NEXT}" > VERSION
+          sed -i -E 's/^([[:space:]]*version=")[0-9]+\.[0-9]+\.[0-9]+(")/\1'"${NEXT_BARE}"'\2/' images/cli/Dockerfile.konflux
+          if ! grep -q "version=\"${NEXT_BARE}\"" images/cli/Dockerfile.konflux; then
+            echo "::error::could not update the EC version label in images/cli/Dockerfile.konflux"
+            exit 1
+          fi
+
+      - name: Commit and push the bump branch
+        if: env.skip_bump != 'true'
+        env:
+          NEXT: ${{ steps.next.outputs.next }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "${BUMP_BRANCH}"
+          git add VERSION images/cli/Dockerfile.konflux
+          git commit -s -m "Bump the release version to ${NEXT}"
+          git push --force "https://x-access-token:${PR_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "${BUMP_BRANCH}"
+
+      - name: Open or update the bump PR
+        if: env.skip_bump != 'true'
+        env:
+          GH_TOKEN: ${{ env.PR_TOKEN }}
+          NEXT: ${{ steps.next.outputs.next }}
+          RETARGET_PR: ${{ env.retarget_pr }}
+        run: |
+          set -euo pipefail
+          title="Bump the release version to ${NEXT}"
+          cat > pr-body.md <<EOF
+          # Description
+
+          Automated z-stream version bump opened by the release automation
+          workflow after the ${TAG} tag was pushed. Raises the VERSION file and
+          the container image version label to ${NEXT} so unreleased builds do
+          not reuse a released version string. Edit both values in this PR for
+          a minor or major bump if the next release warrants more than a
+          z-stream bump.
+
+          Github / Jira issue: https://redhat.atlassian.net/browse/OCPSTRAT-4069
+
+          ## Type of change
+
+          - [x] Code Improvements (Refactoring, Performance, CI upgrades, etc)
+
+          # How Has This Been Tested?
+
+          The release automation workflow verified that VERSION at the tagged
+          commit equals the tag. make release-build builds with the version
+          from the VERSION file; make build keeps Git-derived versions for
+          development builds.
+
+          ## Expected Outcome
+
+          Unreleased main builds report ${NEXT} in the oc-mirror version output
+          instead of the released ${TAG}.
+          EOF
+          if [ -n "${RETARGET_PR}" ]; then
+            echo "Retargeting the open bump PR #${RETARGET_PR} to ${NEXT}."
+            gh pr edit "${RETARGET_PR}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --title "${title}" \
+              --body-file pr-body.md
+          else
+            gh pr create \
+              --repo "${GITHUB_REPOSITORY}" \
+              --base main \
+              --head "${BUMP_BRANCH}" \
+              --title "${title}" \
+              --body-file pr-body.md
+          fi
