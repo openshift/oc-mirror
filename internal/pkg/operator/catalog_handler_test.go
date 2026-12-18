@@ -4,10 +4,13 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"log"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/operator-framework/operator-registry/alpha/declcfg"
@@ -50,6 +53,192 @@ func TestRelatedImagesFromCatalog(t *testing.T) {
 				assert.Len(t, testCase.expectedBundles, len(res), "the number of expected bundles is different from the one returned")
 			}
 		})
+	}
+}
+
+// warnRecorder records the warning messages logged through it.
+type warnRecorder struct {
+	clog.PluggableLoggerInterface
+	warnings []string
+}
+
+func (l *warnRecorder) Warn(msg string, args ...interface{}) {
+	l.warnings = append(l.warnings, fmt.Sprintf(msg, args...))
+}
+
+// OCPBUGS-159896: opm and OLM accept bundles with related images whose image is empty,
+// for example from optional RELATED_IMAGE_* variables left unset. Those entries are
+// skipped with a warning instead of rejecting the whole bundle.
+func TestRelatedImagesFromCatalogEmptyImages(t *testing.T) {
+	const (
+		pkgName    = "foo"
+		bundleName = "foo.v1.0.0"
+		bundleImg  = "registry.example.com/foo/foo-bundle@sha256:1111111111111111111111111111111111111111111111111111111111111111"
+		operandA   = "registry.example.com/foo/operand-a@sha256:2222222222222222222222222222222222222222222222222222222222222222"
+		operandB   = "registry.example.com/foo/operand-b:v1.0.0"
+	)
+	bundleRelatedImage := v2alpha1.RelatedImage{Name: "", Image: bundleImg, Type: v2alpha1.TypeOperatorBundle}
+	operandARelatedImage := v2alpha1.RelatedImage{Name: "operand-a", Image: operandA, Type: v2alpha1.TypeOperatorRelatedImage}
+	operandBRelatedImage := v2alpha1.RelatedImage{Name: "operand-b", Image: operandB, Type: v2alpha1.TypeOperatorRelatedImage}
+
+	type testCase struct {
+		caseName      string
+		relatedImages []declcfg.RelatedImage
+		// expectedImages are the images returned for the bundle, nil when the bundle is rejected
+		expectedImages []v2alpha1.RelatedImage
+		// expectedSkipped are the names of the related images reported as skipped, in order
+		expectedSkipped []string
+		// expectedErrors are substrings of the returned error, nil when no error is expected
+		expectedErrors []string
+	}
+
+	testCases := []testCase{
+		{
+			caseName: "empty and whitespace-only related images are skipped, the rest of the bundle is kept",
+			relatedImages: []declcfg.RelatedImage{
+				{Name: "", Image: bundleImg},
+				{Name: "operand-a", Image: operandA},
+				{Name: "optional-empty", Image: ""},
+				{Name: "operand-b", Image: operandB},
+				{Name: "optional-blank", Image: "   "},
+				{Name: "optional-tab", Image: "\t\n"},
+				{Name: "", Image: ""},
+			},
+			expectedImages:  []v2alpha1.RelatedImage{bundleRelatedImage, operandARelatedImage, operandBRelatedImage},
+			expectedSkipped: []string{"optional-empty", "optional-blank", "optional-tab", ""},
+		},
+		{
+			caseName: "the bundle image listed with an empty name is kept when its only other related image is empty",
+			relatedImages: []declcfg.RelatedImage{
+				{Name: "", Image: bundleImg},
+				{Name: "optional", Image: ""},
+			},
+			expectedImages:  []v2alpha1.RelatedImage{bundleRelatedImage},
+			expectedSkipped: []string{"optional"},
+		},
+		{
+			// The bundle image is only collected when the bundle lists it as a related image
+			// (OCPBUGS-132865): skipping an empty related image does not change that.
+			caseName: "a bundle that does not list its bundle image keeps only its listed valid related images",
+			relatedImages: []declcfg.RelatedImage{
+				{Name: "operand-a", Image: operandA},
+				{Name: "optional", Image: ""},
+			},
+			expectedImages:  []v2alpha1.RelatedImage{operandARelatedImage},
+			expectedSkipped: []string{"optional"},
+		},
+		{
+			caseName: "valid related images only - unchanged, no warnings",
+			relatedImages: []declcfg.RelatedImage{
+				{Name: "", Image: bundleImg},
+				{Name: "operand-a", Image: operandA},
+				{Name: "operand-b", Image: operandB},
+			},
+			expectedImages: []v2alpha1.RelatedImage{bundleRelatedImage, operandARelatedImage, operandBRelatedImage},
+		},
+		{
+			caseName: "a non-empty image with surrounding whitespace is not trimmed",
+			relatedImages: []declcfg.RelatedImage{
+				{Name: "", Image: bundleImg},
+				{Name: "padded", Image: " " + operandB + " "},
+			},
+			expectedImages: []v2alpha1.RelatedImage{
+				bundleRelatedImage,
+				{Name: "padded", Image: " " + operandB + " ", Type: v2alpha1.TypeOperatorRelatedImage},
+			},
+		},
+		{
+			caseName: "an oci related image still rejects the bundle",
+			relatedImages: []declcfg.RelatedImage{
+				{Name: "", Image: bundleImg},
+				{Name: "optional", Image: ""},
+				{Name: "operand", Image: "oci:///tmp/operand"},
+			},
+			expectedSkipped: []string{"optional"},
+			expectedErrors:  []string{"'oci' is not supported in operator catalogs", "no related images found"},
+		},
+		{
+			caseName: "a related image without tag or digest still rejects the bundle",
+			relatedImages: []declcfg.RelatedImage{
+				{Name: "", Image: bundleImg},
+				{Name: "operand", Image: "registry.example.com/foo/operand-missing-tag"},
+			},
+			expectedErrors: []string{"tag and digest are empty", "no related images found"},
+		},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.caseName, func(t *testing.T) {
+			recorder := &warnRecorder{PluggableLoggerInterface: clog.New("error")}
+			handler := CatalogHandler{Log: recorder}
+			cfg := &declcfg.DeclarativeConfig{Bundles: []declcfg.Bundle{{
+				Name:          bundleName,
+				Package:       pkgName,
+				Image:         bundleImg,
+				RelatedImages: testCase.relatedImages,
+			}}}
+			copyImageSchemaMap := &v2alpha1.CopyImageSchemaMap{OperatorsByImage: make(map[string]map[string]struct{}), BundlesByImage: make(map[string]map[string]string)}
+
+			res, err := handler.getRelatedImagesFromCatalog(cfg, copyImageSchemaMap)
+
+			if testCase.expectedErrors == nil {
+				assert.NoError(t, err)
+			} else {
+				for _, expectedError := range testCase.expectedErrors {
+					assert.ErrorContains(t, err, expectedError)
+				}
+			}
+
+			rejected := testCase.expectedImages == nil
+			if rejected {
+				assert.NotContains(t, res, bundleName, "the bundle should be rejected")
+			} else {
+				assert.Contains(t, res, bundleName, "the bundle should be kept")
+				assert.ElementsMatch(t, testCase.expectedImages, res[bundleName])
+
+				// Every returned image, and only those, is recorded for the operator and the bundle.
+				expectedOperators := make(map[string]map[string]struct{})
+				expectedBundles := make(map[string]map[string]string)
+				for _, ri := range testCase.expectedImages {
+					expectedOperators[consts.DockerProtocol+ri.Image] = map[string]struct{}{pkgName: {}}
+					expectedBundles[consts.DockerProtocol+ri.Image] = map[string]string{bundleImg: bundleName}
+				}
+				assert.Equal(t, expectedOperators, copyImageSchemaMap.OperatorsByImage)
+				assert.Equal(t, expectedBundles, copyImageSchemaMap.BundlesByImage)
+			}
+			assertNoEmptyImageRecorded(t, copyImageSchemaMap)
+			assertSkipWarnings(t, recorder.warnings, testCase.expectedSkipped, rejected, bundleName, pkgName)
+		})
+	}
+}
+
+// assertNoEmptyImageRecorded checks that no empty image reference was recorded in the CopyImageSchemaMap.
+func assertNoEmptyImageRecorded(t *testing.T, copyImageSchemaMap *v2alpha1.CopyImageSchemaMap) {
+	t.Helper()
+	keys := slices.Collect(maps.Keys(copyImageSchemaMap.OperatorsByImage))
+	keys = slices.AppendSeq(keys, maps.Keys(copyImageSchemaMap.BundlesByImage))
+	for _, key := range keys {
+		assert.NotEmpty(t, strings.TrimSpace(strings.TrimPrefix(key, consts.DockerProtocol)), "an empty image was recorded")
+	}
+}
+
+// assertSkipWarnings checks that there is one warning per skipped related image, in order, followed by
+// the warning for the bundle when it is rejected.
+func assertSkipWarnings(t *testing.T, warnings, skipped []string, rejected bool, bundleName, pkgName string) {
+	t.Helper()
+	expectedWarnings := len(skipped)
+	if rejected {
+		expectedWarnings++
+	}
+	if !assert.Len(t, warnings, expectedWarnings) {
+		return
+	}
+	for i, name := range skipped {
+		assert.Contains(t, warnings[i], fmt.Sprintf("related image %q", name))
+		assert.Contains(t, warnings[i], fmt.Sprintf("bundle %s of operator %s", bundleName, pkgName))
+	}
+	if rejected {
+		assert.Contains(t, warnings[expectedWarnings-1], "SKIPPING bundle "+bundleName)
 	}
 }
 

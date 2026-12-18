@@ -1,0 +1,22 @@
+---
+image: ${ORIGIN_REGISTRY}/oc-mirror/oc-mirror-dev:foo-bundle-v0.1.0
+name: foo.v0.1.0
+package: foo
+properties:
+- type: olm.gvk
+  value:
+    group: test.foo
+    kind: Foo
+    version: v1
+- type: olm.package
+  value:
+    packageName: foo
+    version: 0.1.0
+relatedImages:
+- image: ${ORIGIN_REGISTRY}/oc-mirror/oc-mirror-dev:foo-bundle-v0.1.0
+  name: ""
+- image: ${ORIGIN_REGISTRY}/oc-mirror/oc-mirror-dev@${DIGEST:oc-mirror/oc-mirror-dev:operand}
+  name: operator
+- image: ""
+  name: optional-image
+schema: olm.bundle

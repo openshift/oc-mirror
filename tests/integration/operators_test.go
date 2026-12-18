@@ -149,6 +149,36 @@ var _ = Describe("operators", func() {
 		})
 	})
 
+	// OCPBUGS-159896: opm and OLM accept bundles with related images whose image is empty.
+	Describe("catalog with a bundle containing an empty related image", func() {
+		iscFile := filepath.Join("operators", "isc-operator-empty-related-image.yaml")
+
+		It("skips the empty related image and mirrors the rest of the bundle", func() {
+			catalogTag := "test-catalog-empty-related-image"
+			expected := []catalogExpectation{{
+				Destination: testCatalogRepo + ":" + catalogTag,
+				Source:      fixtureImage(testCatalogRepo + ":" + catalogTag),
+				Packages:    map[string]catalogPackageExpectation{"foo": {"beta", map[string][]string{"beta": {"foo.v0.1.0"}}}},
+			}}
+
+			By("running mirrorToDisk against a catalog whose only bundle has an empty related image")
+			result, err := runner.MirrorToDisk(ctx, filepath.Join(iscDir, iscFile), workDir, "--remove-signatures=true")
+			expectOcMirrorCommandSuccess(result, err)
+			Expect(result.Stdout + result.Stderr).To(ContainSubstring(`related image "optional-image" of bundle foo.v0.1.0`))
+
+			By("verifying the archive contains the catalog, the bundle and its operand")
+			expectOperatorArchive(workDir, expected)
+
+			By("running diskToMirror from the archive")
+			result, err = runner.DiskToMirror(ctx, filepath.Join(iscDir, iscFile), workDir, testRegistry.Endpoint(),
+				"--remove-signatures=true", "--dest-tls-verify=false")
+			expectOcMirrorCommandSuccess(result, err)
+
+			By("verifying the catalog, the bundle and its operand are mirrored")
+			expectRegistryContainsExactly(*testRegistry, operatorImages(expected))
+		})
+	})
+
 	Describe("operand platform workaround", Label("operand-platforms"), func() {
 		BeforeEach(func() {
 			Expect(testRegistry.Stop()).To(Succeed())

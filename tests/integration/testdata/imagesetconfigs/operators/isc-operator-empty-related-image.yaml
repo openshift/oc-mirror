@@ -1,0 +1,11 @@
+# ImageSetConfig to test mirroring a catalog whose only bundle has a related image
+# with an empty image (OCPBUGS-159896)
+kind: ImageSetConfiguration
+apiVersion: mirror.openshift.io/v2alpha1
+mirror:
+  operators:
+    - catalog: ${ORIGIN_REGISTRY}/oc-mirror/oc-mirror-dev:test-catalog-empty-related-image
+      packages:
+        - name: foo
+          channels:
+            - name: beta
