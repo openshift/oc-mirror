@@ -16,6 +16,7 @@ import (
 	"github.com/openshift/oc-mirror/v2/internal/pkg/consts"
 
 	"github.com/opencontainers/go-digest"
+	"go.podman.io/image/v5/transports/alltransports"
 
 	"github.com/openshift/oc-mirror/v2/internal/pkg/api/v2alpha1"
 	"github.com/openshift/oc-mirror/v2/internal/pkg/archive"
@@ -198,9 +199,14 @@ func (o DeleteImages) deleteTasks(items []v2alpha1.DeleteItem) ([]deleteTask, []
 			allErrs = append(allErrs, fmt.Errorf("delete destination %s does not match values found in the delete-images yaml file (expected prefix %s/, got %s)", o.Opts.Global.DeleteDestination, deleteDestBase, imgSpecRef.Name))
 			continue
 		}
+		destination, err := scheduledDestination(img.ImageReference, imgSpecRef)
+		if err != nil {
+			allErrs = append(allErrs, err)
+			continue
+		}
 		task := deleteTask{schema: v2alpha1.CopyImageSchema{
 			Origin:      img.ImageName,
-			Destination: img.ImageReference,
+			Destination: destination,
 			Type:        img.Type,
 		}}
 		o.Log.Debug("deleting images %v", task.schema.Destination)
@@ -217,6 +223,25 @@ func (o DeleteImages) deleteTasks(items []v2alpha1.DeleteItem) ([]deleteTask, []
 		}
 	}
 	return tasks, allErrs
+}
+
+// scheduledDestination rewrites a reference that names both a tag and a digest
+// to the digest alone. The Docker transport rejects the combined form. The
+// digest text has to be the whole suffix, so a trailing extra fragment is
+// reported instead of being deleted.
+func scheduledDestination(ref string, spec image.ImageSpec) (string, error) {
+	if spec.Tag == "" || spec.Digest == "" {
+		return ref, nil
+	}
+	token := spec.Algorithm + ":" + spec.Digest
+	if !strings.HasSuffix(spec.Reference, "@"+token) {
+		return "", fmt.Errorf("invalid digest reference %q", ref)
+	}
+	normalized := spec.Transport + spec.Name + "@" + token
+	if _, err := alltransports.ParseImageName(normalized); err != nil {
+		return "", fmt.Errorf("invalid digest reference %q: %w", ref, err)
+	}
+	return normalized, nil
 }
 
 // cacheDestinationFor is the local-cache reference for a validated delete item.

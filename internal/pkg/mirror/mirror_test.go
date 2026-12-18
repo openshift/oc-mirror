@@ -1015,8 +1015,33 @@ func TestManifestAbsent(t *testing.T) {
 		Code:    errcode.ErrorCodeUnauthorized,
 		Message: "authentication required",
 	})))
+	assert.False(t, manifestAbsent(fmt.Errorf("deleting localhost:5000/ns/app:tag: %w", errcode.Error{
+		Code:    errcode.ErrorCodeDenied,
+		Message: "Image may not exist or is not stored with a v2 Schema in a v2 registry",
+	})))
 	assert.False(t, manifestAbsent(docker.UnexpectedHTTPStatusError{StatusCode: http.StatusInternalServerError}))
 	assert.False(t, manifestAbsent(nil))
+}
+
+func TestClassifyDeleteAttempt(t *testing.T) {
+	absent := fmt.Errorf("Unable to delete localhost:5000/ns/app:tag. Image may not exist or is not stored with a v2 Schema in a v2 registry")
+	sigErr := fmt.Errorf("remove signature: device busy")
+
+	got, prior := classifyDeleteAttempt(absent, nil)
+	assert.NoError(t, got)
+	assert.NoError(t, prior)
+
+	got, prior = classifyDeleteAttempt(sigErr, nil)
+	assert.Equal(t, sigErr, got)
+	assert.Equal(t, sigErr, prior)
+
+	got, prior = classifyDeleteAttempt(absent, sigErr)
+	assert.Equal(t, sigErr, got)
+	assert.Equal(t, sigErr, prior)
+
+	got, prior = classifyDeleteAttempt(nil, sigErr)
+	assert.NoError(t, got)
+	assert.Equal(t, sigErr, prior)
 }
 
 func TestRetryOptionsFrom(t *testing.T) {

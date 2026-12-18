@@ -17,6 +17,7 @@ import (
 	"github.com/openshift/oc-mirror/v2/internal/pkg/consts"
 
 	"github.com/openshift/oc-mirror/v2/internal/pkg/api/v2alpha1"
+	"github.com/openshift/oc-mirror/v2/internal/pkg/image"
 	clog "github.com/openshift/oc-mirror/v2/internal/pkg/log"
 	mirror "github.com/openshift/oc-mirror/v2/internal/pkg/mirror"
 )
@@ -597,6 +598,29 @@ func TestDeleteImagesWithTargetRepoAndTag(t *testing.T) {
 
 // OCPBUGS-105878: for a tag+digest image, --force-cache-delete must target the cache
 // under the digest key, while the remote deletion keeps the human tag.
+func TestScheduledDestination(t *testing.T) {
+	const hex = "44d75007b39e0e1bbf1bcfd0721245add54c54c3f83903f8926fb4bef6827aa2"
+	combined := "docker://localhost:5000/myregistry/testns/repo:v1@sha256:" + hex
+	spec, err := image.ParseRef(combined)
+	require.NoError(t, err)
+	got, err := scheduledDestination(combined, spec)
+	require.NoError(t, err)
+	require.Equal(t, "docker://localhost:5000/myregistry/testns/repo@sha256:"+hex, got)
+
+	tagOnly := "docker://localhost:5000/myregistry/testns/repo:v1"
+	spec, err = image.ParseRef(tagOnly)
+	require.NoError(t, err)
+	got, err = scheduledDestination(tagOnly, spec)
+	require.NoError(t, err)
+	require.Equal(t, tagOnly, got)
+
+	junk := combined + "@extra"
+	spec, err = image.ParseRef(junk)
+	require.NoError(t, err)
+	_, err = scheduledDestination(junk, spec)
+	require.Error(t, err)
+}
+
 func TestDeleteRegistryImagesForceCacheDeleteTagAndDigest(t *testing.T) {
 	log := clog.New("trace")
 
