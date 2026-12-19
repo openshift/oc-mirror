@@ -1,0 +1,13 @@
+# Intentionally reuses the pre-install hook image to exercise deduplication across hooks.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: post-install-hook
+  annotations:
+    "helm.sh/hook": post-install
+spec:
+  template:
+    spec:
+      containers:
+      - name: post-install
+        image: ${ORIGIN_REGISTRY}/oc-mirror/oc-mirror-dev:foo-bundle-v0.2.0

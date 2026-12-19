@@ -374,6 +374,81 @@ func TestValidate(t *testing.T) {
 			},
 			expError: `invalid configuration: catalog "test-catalog1:latest": operator "package1": duplicate channel entry "channel1"`,
 		},
+		{
+			name: "Valid/HelmSkipHooks",
+			config: &v2alpha1.ImageSetConfiguration{
+				ImageSetConfigurationSpec: v2alpha1.ImageSetConfigurationSpec{
+					Mirror: v2alpha1.Mirror{
+						Helm: v2alpha1.Helm{
+							SkipHooks: v2alpha1.HelmSkipHooksTest,
+							Local: []v2alpha1.Chart{
+								{Name: "local-none", Path: "/tmp/a.tgz", SkipHooks: v2alpha1.HelmSkipHooksNone},
+								{Name: "local-unset", Path: "/tmp/b.tgz"},
+							},
+							Repositories: []v2alpha1.Repository{
+								{
+									Name: "my-repo",
+									URL:  "https://example.com/charts",
+									Charts: []v2alpha1.Chart{
+										{Name: "chart-all", Version: "1.0.0", SkipHooks: v2alpha1.HelmSkipHooksAll},
+										{Name: "chart-test", Version: "1.0.0", SkipHooks: v2alpha1.HelmSkipHooksTest},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+		{
+			name: "Invalid/HelmSkipHooksGlobal",
+			config: &v2alpha1.ImageSetConfiguration{
+				ImageSetConfigurationSpec: v2alpha1.ImageSetConfigurationSpec{
+					Mirror: v2alpha1.Mirror{
+						Helm: v2alpha1.Helm{
+							SkipHooks: "invalid",
+						},
+					},
+				},
+			},
+			expError: `invalid configuration: helm: invalid skipHooks value "invalid": must be one of "test", "none", or "all"`,
+		},
+		{
+			name: "Invalid/HelmSkipHooksLocalChart",
+			config: &v2alpha1.ImageSetConfiguration{
+				ImageSetConfigurationSpec: v2alpha1.ImageSetConfigurationSpec{
+					Mirror: v2alpha1.Mirror{
+						Helm: v2alpha1.Helm{
+							Local: []v2alpha1.Chart{
+								{Name: "my-local", Path: "/tmp/a.tgz", SkipHooks: "bad"},
+							},
+						},
+					},
+				},
+			},
+			expError: `invalid configuration: helm: local chart "my-local": invalid skipHooks value "bad": must be one of "test", "none", or "all"`,
+		},
+		{
+			name: "Invalid/HelmSkipHooksRepoChart",
+			config: &v2alpha1.ImageSetConfiguration{
+				ImageSetConfigurationSpec: v2alpha1.ImageSetConfigurationSpec{
+					Mirror: v2alpha1.Mirror{
+						Helm: v2alpha1.Helm{
+							Repositories: []v2alpha1.Repository{
+								{
+									Name: "my-repo",
+									URL:  "https://example.com/charts",
+									Charts: []v2alpha1.Chart{
+										{Name: "my-chart", Version: "1.0.0", SkipHooks: "lifecycle"},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+			expError: `invalid configuration: helm: repository "my-repo": chart "my-chart": invalid skipHooks value "lifecycle": must be one of "test", "none", or "all"`,
+		},
 	}
 
 	for _, c := range cases {
@@ -381,6 +456,71 @@ func TestValidate(t *testing.T) {
 			err := Validate(c.config)
 			if c.expError != "" {
 				require.EqualError(t, err, c.expError)
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}
+
+func TestValidateDeleteHelmSkipHooks(t *testing.T) {
+	tests := []struct {
+		name     string
+		helm     v2alpha1.Helm
+		expError string
+	}{
+		{
+			name: "Valid/AllLevels",
+			helm: v2alpha1.Helm{
+				SkipHooks: v2alpha1.HelmSkipHooksAll,
+				Local: []v2alpha1.Chart{
+					{Name: "local-chart", Path: "/tmp/a.tgz", SkipHooks: v2alpha1.HelmSkipHooksNone},
+				},
+				Repositories: []v2alpha1.Repository{
+					{
+						Name: "repo",
+						URL:  "https://example.com/charts",
+						Charts: []v2alpha1.Chart{
+							{Name: "repo-chart", Version: "1.0.0", SkipHooks: v2alpha1.HelmSkipHooksTest},
+						},
+					},
+				},
+			},
+		},
+		{
+			name: "Invalid/HelmLevel",
+			helm: v2alpha1.Helm{
+				SkipHooks: "bogus",
+			},
+			expError: `invalid configuration: helm: invalid skipHooks value "bogus": must be one of "test", "none", or "all"`,
+		},
+		{
+			name: "Invalid/RepoChartLevel",
+			helm: v2alpha1.Helm{
+				Repositories: []v2alpha1.Repository{
+					{
+						Name: "repo",
+						URL:  "https://example.com/charts",
+						Charts: []v2alpha1.Chart{
+							{Name: "repo-chart", Version: "1.0.0", SkipHooks: "bogus"},
+						},
+					},
+				},
+			},
+			expError: `invalid configuration: helm: repository "repo": chart "repo-chart": invalid skipHooks value "bogus": must be one of "test", "none", or "all"`,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &v2alpha1.DeleteImageSetConfiguration{
+				DeleteImageSetConfigurationSpec: v2alpha1.DeleteImageSetConfigurationSpec{
+					Delete: v2alpha1.Delete{Helm: tc.helm},
+				},
+			}
+			err := ValidateDelete(cfg)
+			if tc.expError != "" {
+				require.EqualError(t, err, tc.expError)
 			} else {
 				require.NoError(t, err)
 			}

@@ -1,0 +1,12 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: mixed-hook
+  annotations:
+    "helm.sh/hook": test,post-upgrade
+spec:
+  template:
+    spec:
+      containers:
+      - name: mixed
+        image: ${ORIGIN_REGISTRY}/oc-mirror/oc-mirror-dev:foo-bundle-v0.3.0

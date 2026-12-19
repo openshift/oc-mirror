@@ -256,13 +256,55 @@ func (o Operator) IsFBCOCI() bool {
 	return strings.HasPrefix(o.Catalog, consts.OciProtocolTrimmed)
 }
 
+// HelmSkipHooks defines which Helm hook templates are skipped when collecting
+// images from Helm charts.
+type HelmSkipHooks string
+
+const (
+	// HelmSkipHooksTest skips test-only hook templates while mirroring
+	// lifecycle hooks (e.g. pre-install, post-upgrade). This is the default
+	// when SkipHooks is unset.
+	HelmSkipHooksTest HelmSkipHooks = "test"
+	// HelmSkipHooksNone mirrors images from all hook templates, including test hooks.
+	HelmSkipHooksNone HelmSkipHooks = "none"
+	// HelmSkipHooksAll skips all hook templates.
+	HelmSkipHooksAll HelmSkipHooks = "all"
+)
+
+// IsValid reports whether s is empty (unset) or one of the supported values.
+func (s HelmSkipHooks) IsValid() bool {
+	switch s {
+	case "", HelmSkipHooksTest, HelmSkipHooksNone, HelmSkipHooksAll:
+		return true
+	default:
+		return false
+	}
+}
+
 // Helm defines the configuration for Helm chart download
 // and image mirroring
 type Helm struct {
+	// SkipHooks controls which Helm hook templates are skipped when collecting
+	// images from charts. Valid values are "test" (default, skips test-only
+	// hooks), "none" (includes all hooks), and "all" (skips all hooks).
+	// Can be overridden per chart via Chart.SkipHooks.
+	SkipHooks HelmSkipHooks `json:"skipHooks,omitempty"`
 	// Repositories are the Helm repositories containing the charts
 	Repositories []Repository `json:"repositories,omitempty"`
 	// Local is the configuration for locally stored helm charts
 	Local []Chart `json:"local,omitempty"`
+}
+
+// EffectiveSkipHooks returns the resolved SkipHooks setting for a chart,
+// preferring chart-level over helm-level and defaulting to HelmSkipHooksTest.
+func (h Helm) EffectiveSkipHooks(chart Chart) HelmSkipHooks {
+	if chart.SkipHooks != "" {
+		return chart.SkipHooks
+	}
+	if h.SkipHooks != "" {
+		return h.SkipHooks
+	}
+	return HelmSkipHooksTest
 }
 
 // Repository defines the configuration for a Helm repository.
@@ -294,6 +336,9 @@ type Chart struct {
 	// for multi-architecture images referenced by this chart. If empty, mirrors all platforms.
 	// Example: [{OS: "linux", Architecture: "amd64"}, {OS: "linux", Architecture: "arm64"}]
 	Platforms []InstancePlatformFilter `json:"platforms,omitempty"`
+	// SkipHooks controls which Helm hook templates are skipped for this chart,
+	// overriding Helm.SkipHooks when set. Valid values are "test", "none", and "all".
+	SkipHooks HelmSkipHooks `json:"skipHooks,omitempty"`
 }
 
 // AdditionalImage contains image pull information for additional images,

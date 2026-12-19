@@ -1,0 +1,7 @@
+apiVersion: v2
+name: hooks
+description: >-
+  Minimal local chart used by tests/integration/helm_test.go to verify
+  helm hook image collection and skipHooks filtering (test, none, all). Not a
+  real workload chart - do not use outside of this test.
+version: 0.1.0

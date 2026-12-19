@@ -14,6 +14,9 @@ import (
 
 	"github.com/otiai10/copy"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	helmchart "helm.sh/helm/v3/pkg/chart"
+	helmrelease "helm.sh/helm/v3/pkg/release"
 	helmrepo "helm.sh/helm/v3/pkg/repo"
 
 	"github.com/openshift/oc-mirror/v2/internal/pkg/api/v2alpha1"
@@ -100,6 +103,12 @@ func TestHelmImageCollector(t *testing.T) {
 					Source:      consts.DockerProtocol + "registry.k8s.io/ingress-nginx/controller@sha256:d2fbc4ec70d8aa2050dd91a91506e998765e86c96f32cffb56c503c9c34eed5b",
 					Destination: consts.DockerProtocol + "localhost:8888/ingress-nginx/controller:sha256-d2fbc4ec70d8aa2050dd91a91506e998765e86c96f32cffb56c503c9c34eed5b",
 					Origin:      consts.DockerProtocol + "registry.k8s.io/ingress-nginx/controller:v1.12.1@sha256:d2fbc4ec70d8aa2050dd91a91506e998765e86c96f32cffb56c503c9c34eed5b",
+					Type:        v2alpha1.TypeHelmImage,
+				},
+				{
+					Source:      consts.DockerProtocol + "registry.k8s.io/ingress-nginx/kube-webhook-certgen@sha256:e8825994b7a2c7497375a9b945f386506ca6a3eda80b89b74ef2db743f66a5ea",
+					Destination: consts.DockerProtocol + "localhost:8888/ingress-nginx/kube-webhook-certgen:sha256-e8825994b7a2c7497375a9b945f386506ca6a3eda80b89b74ef2db743f66a5ea",
+					Origin:      consts.DockerProtocol + "registry.k8s.io/ingress-nginx/kube-webhook-certgen:v1.5.2@sha256:e8825994b7a2c7497375a9b945f386506ca6a3eda80b89b74ef2db743f66a5ea",
 					Type:        v2alpha1.TypeHelmImage,
 				},
 			},
@@ -236,6 +245,12 @@ func TestHelmImageCollector(t *testing.T) {
 					Origin:      consts.DockerProtocol + "registry.k8s.io/ingress-nginx/controller:v1.12.1@sha256:d2fbc4ec70d8aa2050dd91a91506e998765e86c96f32cffb56c503c9c34eed5b",
 					Type:        v2alpha1.TypeHelmImage,
 				},
+				{
+					Source:      consts.DockerProtocol + "registry.k8s.io/ingress-nginx/kube-webhook-certgen@sha256:e8825994b7a2c7497375a9b945f386506ca6a3eda80b89b74ef2db743f66a5ea",
+					Destination: testDest + "/ingress-nginx/kube-webhook-certgen:v1.5.2",
+					Origin:      consts.DockerProtocol + "registry.k8s.io/ingress-nginx/kube-webhook-certgen:v1.5.2@sha256:e8825994b7a2c7497375a9b945f386506ca6a3eda80b89b74ef2db743f66a5ea",
+					Type:        v2alpha1.TypeHelmImage,
+				},
 			},
 			expectedError: nil,
 		},
@@ -370,6 +385,12 @@ func TestHelmImageCollector(t *testing.T) {
 					Source:      consts.DockerProtocol + testLocalStorageFQDN + "/ingress-nginx/controller:sha256-d2fbc4ec70d8aa2050dd91a91506e998765e86c96f32cffb56c503c9c34eed5b",
 					Destination: testDest + "/ingress-nginx/controller:v1.12.1",
 					Origin:      consts.DockerProtocol + "registry.k8s.io/ingress-nginx/controller:v1.12.1@sha256:d2fbc4ec70d8aa2050dd91a91506e998765e86c96f32cffb56c503c9c34eed5b",
+					Type:        v2alpha1.TypeHelmImage,
+				},
+				{
+					Source:      consts.DockerProtocol + testLocalStorageFQDN + "/ingress-nginx/kube-webhook-certgen:sha256-e8825994b7a2c7497375a9b945f386506ca6a3eda80b89b74ef2db743f66a5ea",
+					Destination: testDest + "/ingress-nginx/kube-webhook-certgen:v1.5.2",
+					Origin:      consts.DockerProtocol + "registry.k8s.io/ingress-nginx/kube-webhook-certgen:v1.5.2@sha256:e8825994b7a2c7497375a9b945f386506ca6a3eda80b89b74ef2db743f66a5ea",
 					Type:        v2alpha1.TypeHelmImage,
 				},
 			},
@@ -1275,4 +1296,447 @@ func TestHelmCopyBatchSameDigestDifferentTags(t *testing.T) {
 		assert.Equal(t, res[0].Source, res[1].Source, "both tags are read from the one shared cache entry")
 		assert.NotEqual(t, res[0].Destination, res[1].Destination, "both distinct tags must be recreated")
 	})
+}
+
+func TestIsHelmTestHook(t *testing.T) {
+	tests := []struct {
+		name string
+		hook *helmrelease.Hook
+		want bool
+	}{
+		{
+			name: "nil hook",
+			hook: nil,
+			want: false,
+		},
+		{
+			name: "empty events",
+			hook: &helmrelease.Hook{},
+			want: false,
+		},
+		{
+			name: "test-only hook",
+			hook: &helmrelease.Hook{Events: []helmrelease.HookEvent{helmrelease.HookTest}},
+			want: true,
+		},
+		{
+			name: "lifecycle hook",
+			hook: &helmrelease.Hook{Events: []helmrelease.HookEvent{helmrelease.HookPreInstall, helmrelease.HookPreUpgrade}},
+			want: false,
+		},
+		{
+			name: "mixed test and lifecycle hook",
+			hook: &helmrelease.Hook{Events: []helmrelease.HookEvent{helmrelease.HookTest, helmrelease.HookPreInstall}},
+			want: false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, isHelmTestHook(tc.hook))
+		})
+	}
+}
+
+func TestShouldSkipHook(t *testing.T) {
+	testOnlyHook := &helmrelease.Hook{Events: []helmrelease.HookEvent{helmrelease.HookTest}}
+	lifecycleHook := &helmrelease.Hook{Events: []helmrelease.HookEvent{helmrelease.HookPreInstall}}
+	mixedHook := &helmrelease.Hook{Events: []helmrelease.HookEvent{helmrelease.HookTest, helmrelease.HookPostUpgrade}}
+
+	tests := []struct {
+		name      string
+		hook      *helmrelease.Hook
+		skipHooks v2alpha1.HelmSkipHooks
+		wantSkip  bool
+	}{
+		{name: "nil hook always skipped", hook: nil, skipHooks: v2alpha1.HelmSkipHooksNone, wantSkip: true},
+		{name: "unset skips test-only", hook: testOnlyHook, skipHooks: "", wantSkip: true},
+		{name: "unset keeps lifecycle", hook: lifecycleHook, skipHooks: "", wantSkip: false},
+		{name: "unset keeps mixed", hook: mixedHook, skipHooks: "", wantSkip: false},
+		{name: "test skips test-only", hook: testOnlyHook, skipHooks: v2alpha1.HelmSkipHooksTest, wantSkip: true},
+		{name: "test keeps lifecycle", hook: lifecycleHook, skipHooks: v2alpha1.HelmSkipHooksTest, wantSkip: false},
+		{name: "test keeps mixed", hook: mixedHook, skipHooks: v2alpha1.HelmSkipHooksTest, wantSkip: false},
+		{name: "none keeps test-only", hook: testOnlyHook, skipHooks: v2alpha1.HelmSkipHooksNone, wantSkip: false},
+		{name: "none keeps lifecycle", hook: lifecycleHook, skipHooks: v2alpha1.HelmSkipHooksNone, wantSkip: false},
+		{name: "none keeps mixed", hook: mixedHook, skipHooks: v2alpha1.HelmSkipHooksNone, wantSkip: false},
+		{name: "all skips test-only", hook: testOnlyHook, skipHooks: v2alpha1.HelmSkipHooksAll, wantSkip: true},
+		{name: "all skips lifecycle", hook: lifecycleHook, skipHooks: v2alpha1.HelmSkipHooksAll, wantSkip: true},
+		{name: "all skips mixed", hook: mixedHook, skipHooks: v2alpha1.HelmSkipHooksAll, wantSkip: true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.wantSkip, shouldSkipHook(tc.hook, tc.skipHooks))
+		})
+	}
+}
+
+func TestUniqueRelatedImages(t *testing.T) {
+	t.Run("empty slice", func(t *testing.T) {
+		assert.Empty(t, uniqueRelatedImages(nil))
+		assert.Empty(t, uniqueRelatedImages([]v2alpha1.RelatedImage{}))
+	})
+
+	t.Run("removes duplicates preserving order", func(t *testing.T) {
+		in := []v2alpha1.RelatedImage{
+			{Image: "docker://registry.example.com/app:v1", Type: v2alpha1.TypeHelmImage},
+			{Image: "docker://registry.example.com/hook:v1", Type: v2alpha1.TypeHelmImage},
+			{Image: "docker://registry.example.com/app:v1", Type: v2alpha1.TypeHelmImage},
+			{Image: "docker://registry.example.com/hook:v1", Type: v2alpha1.TypeHelmImage},
+			{Image: "docker://registry.example.com/other:v2", Type: v2alpha1.TypeHelmImage},
+		}
+		want := []v2alpha1.RelatedImage{
+			{Image: "docker://registry.example.com/app:v1", Type: v2alpha1.TypeHelmImage},
+			{Image: "docker://registry.example.com/hook:v1", Type: v2alpha1.TypeHelmImage},
+			{Image: "docker://registry.example.com/other:v2", Type: v2alpha1.TypeHelmImage},
+		}
+		assert.Equal(t, want, uniqueRelatedImages(in))
+	})
+}
+
+func TestGetHelmTemplatesSkipHooks(t *testing.T) {
+	ch := &helmchart.Chart{
+		Metadata: &helmchart.Metadata{
+			Name:       "hooks-test",
+			Version:    "1.0.0",
+			APIVersion: helmchart.APIVersionV2,
+		},
+		Templates: []*helmchart.File{
+			{
+				Name: "templates/deployment.yaml",
+				Data: []byte(`apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: main-app
+spec:
+  template:
+    spec:
+      containers:
+        - name: app
+          image: registry.example.com/app:1.0.0
+`),
+			},
+			{
+				Name: "templates/pre-install-job.yaml",
+				Data: []byte(`apiVersion: batch/v1
+kind: Job
+metadata:
+  name: pre-install-job
+  annotations:
+    "helm.sh/hook": pre-install
+spec:
+  template:
+    spec:
+      containers:
+        - name: migrate
+          image: registry.example.com/pre-install:1.0.0
+`),
+			},
+			{
+				Name: "templates/mixed-hook-job.yaml",
+				Data: []byte(`apiVersion: batch/v1
+kind: Job
+metadata:
+  name: mixed-hook-job
+  annotations:
+    "helm.sh/hook": test,post-upgrade
+spec:
+  template:
+    spec:
+      containers:
+        - name: verify
+          image: registry.example.com/mixed-hook:1.0.0
+`),
+			},
+			{
+				Name: "templates/test-pod.yaml",
+				Data: []byte(`apiVersion: v1
+kind: Pod
+metadata:
+  name: test-pod
+  annotations:
+    "helm.sh/hook": test
+spec:
+  containers:
+    - name: test
+      image: registry.example.com/test-only:1.0.0
+`),
+			},
+			{
+				Name: "templates/test-success-pod.yaml",
+				Data: []byte(`apiVersion: v1
+kind: Pod
+metadata:
+  name: test-success-pod
+  annotations:
+    "helm.sh/hook": test-success
+spec:
+  containers:
+    - name: test-legacy
+      image: registry.example.com/test-legacy:1.0.0
+`),
+			},
+		},
+	}
+
+	lsc = &LocalStorageCollector{Log: clog.New("trace")}
+
+	extractImages := func(t *testing.T, templates string) []string {
+		t.Helper()
+		var got []string
+		for _, doc := range bytes.Split([]byte(templates), []byte("\n---\n")) {
+			imgs, err := findImages(doc, getImagesPath()...)
+			require.NoError(t, err)
+			for _, img := range imgs {
+				got = append(got, img.Image)
+			}
+		}
+		return got
+	}
+
+	tests := []struct {
+		name      string
+		skipHooks v2alpha1.HelmSkipHooks
+		wantImgs  []string
+		wantErr   bool
+	}{
+		{
+			name:      "default (unset) includes lifecycle and mixed hooks, skips test-only hooks",
+			skipHooks: "",
+			wantImgs: []string{
+				consts.DockerProtocol + "registry.example.com/app:1.0.0",
+				consts.DockerProtocol + "registry.example.com/pre-install:1.0.0",
+				consts.DockerProtocol + "registry.example.com/mixed-hook:1.0.0",
+			},
+		},
+		{
+			name:      "test includes lifecycle and mixed hooks, skips test-only hooks",
+			skipHooks: v2alpha1.HelmSkipHooksTest,
+			wantImgs: []string{
+				consts.DockerProtocol + "registry.example.com/app:1.0.0",
+				consts.DockerProtocol + "registry.example.com/pre-install:1.0.0",
+				consts.DockerProtocol + "registry.example.com/mixed-hook:1.0.0",
+			},
+		},
+		{
+			name:      "none includes all hooks including test and legacy test-success hooks",
+			skipHooks: v2alpha1.HelmSkipHooksNone,
+			wantImgs: []string{
+				consts.DockerProtocol + "registry.example.com/app:1.0.0",
+				consts.DockerProtocol + "registry.example.com/pre-install:1.0.0",
+				consts.DockerProtocol + "registry.example.com/mixed-hook:1.0.0",
+				consts.DockerProtocol + "registry.example.com/test-only:1.0.0",
+				consts.DockerProtocol + "registry.example.com/test-legacy:1.0.0",
+			},
+		},
+		{
+			name:      "all skips all hooks",
+			skipHooks: v2alpha1.HelmSkipHooksAll,
+			wantImgs: []string{
+				consts.DockerProtocol + "registry.example.com/app:1.0.0",
+			},
+		},
+		{
+			name:      "invalid skipHooks returns error",
+			skipHooks: "invalid",
+			wantErr:   true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			templates, err := getHelmTemplates(ch, tc.skipHooks)
+			if tc.wantErr {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			assert.ElementsMatch(t, tc.wantImgs, extractImages(t, templates))
+		})
+	}
+}
+
+func TestHelmImageCollectorSkipHooks(t *testing.T) {
+	log := clog.New("trace")
+	ctx := context.Background()
+
+	const (
+		ingressControllerOrigin = consts.DockerProtocol + "registry.k8s.io/ingress-nginx/controller:v1.12.1@sha256:d2fbc4ec70d8aa2050dd91a91506e998765e86c96f32cffb56c503c9c34eed5b"
+		ingressCertgenOrigin    = consts.DockerProtocol + "registry.k8s.io/ingress-nginx/kube-webhook-certgen:v1.5.2@sha256:e8825994b7a2c7497375a9b945f386506ca6a3eda80b89b74ef2db743f66a5ea"
+		podinfoAppOrigin        = consts.DockerProtocol + "ghcr.io/stefanprodan/podinfo:5.0.0"
+		podinfoCurlTestOrigin   = consts.DockerProtocol + "curlimages/curl:7.69.0"
+	)
+
+	tests := []struct {
+		name        string
+		mode        string
+		helmConfig  v2alpha1.Helm
+		wantOrigins []string
+		mustInclude []string
+	}{
+		{
+			name: "helm skipHooks=all skips lifecycle hooks on local chart (M2D)",
+			mode: mirror.MirrorToDisk,
+			helmConfig: v2alpha1.Helm{
+				SkipHooks: v2alpha1.HelmSkipHooksAll,
+				Local: []v2alpha1.Chart{
+					{Name: "ingress-nginx", Path: filepath.Join(testChartsDataPath, "ingress-nginx-4.12.1.tgz")},
+				},
+			},
+			wantOrigins: []string{ingressControllerOrigin},
+		},
+		{
+			name: "helm skipHooks=all skips lifecycle hooks on local chart (D2M)",
+			mode: mirror.DiskToMirror,
+			helmConfig: v2alpha1.Helm{
+				SkipHooks: v2alpha1.HelmSkipHooksAll,
+				Local: []v2alpha1.Chart{
+					{Name: "ingress-nginx", Path: filepath.Join(testChartsDataPath, "ingress-nginx-4.12.1.tgz")},
+				},
+			},
+			wantOrigins: []string{ingressControllerOrigin},
+		},
+		{
+			name: "chart skipHooks=test overrides helm skipHooks=all on local chart",
+			mode: mirror.MirrorToDisk,
+			helmConfig: v2alpha1.Helm{
+				SkipHooks: v2alpha1.HelmSkipHooksAll,
+				Local: []v2alpha1.Chart{
+					{
+						Name:      "ingress-nginx",
+						Path:      filepath.Join(testChartsDataPath, "ingress-nginx-4.12.1.tgz"),
+						SkipHooks: v2alpha1.HelmSkipHooksTest,
+					},
+				},
+			},
+			wantOrigins: []string{ingressControllerOrigin, ingressCertgenOrigin},
+		},
+		{
+			name: "chart skipHooks=all overrides default on local chart",
+			mode: mirror.MirrorToMirror,
+			helmConfig: v2alpha1.Helm{
+				Local: []v2alpha1.Chart{
+					{
+						Name:      "ingress-nginx",
+						Path:      filepath.Join(testChartsDataPath, "ingress-nginx-4.12.1.tgz"),
+						SkipHooks: v2alpha1.HelmSkipHooksAll,
+					},
+				},
+			},
+			wantOrigins: []string{ingressControllerOrigin},
+		},
+		{
+			name: "helm skipHooks=none includes podinfo test-success hooks",
+			mode: mirror.MirrorToDisk,
+			helmConfig: v2alpha1.Helm{
+				SkipHooks: v2alpha1.HelmSkipHooksNone,
+				Local: []v2alpha1.Chart{
+					{Name: "podinfo", Path: filepath.Join(testChartsDataPath, "podinfo-5.0.0.tgz")},
+				},
+			},
+			mustInclude: []string{podinfoAppOrigin, podinfoCurlTestOrigin},
+		},
+		{
+			name: "chart skipHooks=test overrides helm skipHooks=none on repository chart",
+			mode: mirror.MirrorToDisk,
+			helmConfig: v2alpha1.Helm{
+				SkipHooks: v2alpha1.HelmSkipHooksNone,
+				Repositories: []v2alpha1.Repository{
+					{
+						Name: "podinfo",
+						URL:  "https://stefanprodan.github.io/podinfo",
+						Charts: []v2alpha1.Chart{
+							{Name: "podinfo", Version: "5.0.0", SkipHooks: v2alpha1.HelmSkipHooksTest},
+						},
+					},
+				},
+			},
+			wantOrigins: []string{podinfoAppOrigin},
+		},
+		{
+			name: "chart skipHooks=none overrides default on repository chart (D2M)",
+			mode: mirror.DiskToMirror,
+			helmConfig: v2alpha1.Helm{
+				Repositories: []v2alpha1.Repository{
+					{
+						Name: "podinfo",
+						URL:  "https://stefanprodan.github.io/podinfo",
+						Charts: []v2alpha1.Chart{
+							{Name: "podinfo", Version: "5.0.0", SkipHooks: v2alpha1.HelmSkipHooksNone},
+						},
+					},
+				},
+			},
+			mustInclude: []string{podinfoAppOrigin, podinfoCurlTestOrigin},
+		},
+		{
+			name: "repository omitting charts inherits helm skipHooks=none",
+			mode: mirror.MirrorToDisk,
+			helmConfig: v2alpha1.Helm{
+				SkipHooks: v2alpha1.HelmSkipHooksNone,
+				Repositories: []v2alpha1.Repository{
+					{Name: "example", URL: "https://example.test/charts"},
+				},
+			},
+			mustInclude: []string{podinfoAppOrigin, podinfoCurlTestOrigin},
+		},
+		{
+			name: "duplicate images across charts are deduplicated",
+			mode: mirror.MirrorToDisk,
+			helmConfig: v2alpha1.Helm{
+				Local: []v2alpha1.Chart{
+					{Name: "podinfo-1", Path: filepath.Join(testChartsDataPath, "podinfo-5.0.0.tgz")},
+					{Name: "podinfo-2", Path: filepath.Join(testChartsDataPath, "podinfo-5.0.0.tgz")},
+				},
+			},
+			wantOrigins: []string{podinfoAppOrigin},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			workingDir, err := prepareFolder(t.TempDir())
+			require.NoError(t, err)
+
+			_, srcOpts := mirror.ImageSrcFlags(nil, nil, nil, "src-", "screds")
+			opts := mirror.CopyOptions{
+				Mode:             tc.mode,
+				Global:           &mirror.GlobalOptions{WorkingDir: workingDir},
+				LocalStorageFQDN: testLocalStorageFQDN,
+				Destination:      testDest,
+				SrcImage:         srcOpts,
+			}
+
+			testCfg := v2alpha1.ImageSetConfiguration{
+				ImageSetConfigurationSpec: v2alpha1.ImageSetConfigurationSpec{
+					Mirror: v2alpha1.Mirror{Helm: tc.helmConfig},
+				},
+			}
+
+			var httpClient webClient = MockHttpClient{}
+			if len(tc.helmConfig.Repositories) > 0 && tc.helmConfig.Repositories[0].URL == "https://example.test/charts" {
+				httpClient = &recordingHTTPClient{}
+			}
+
+			collector := New(log, testCfg, opts, MockIndexDownloader{}, MockChartDownloader{}, httpClient)
+			if tc.mode == mirror.DiskToMirror {
+				require.NoError(t, prepareDiskToMirror(testCase{helmConfig: tc.helmConfig}))
+			}
+
+			cs, err := collector.HelmImageCollector(ctx)
+			require.NoError(t, err)
+
+			gotOrigins := make([]string, 0, len(cs.AllImages))
+			for _, img := range cs.AllImages {
+				gotOrigins = append(gotOrigins, img.Origin)
+			}
+
+			if len(tc.wantOrigins) > 0 {
+				assert.ElementsMatch(t, tc.wantOrigins, gotOrigins)
+			}
+			for _, want := range tc.mustInclude {
+				assert.Contains(t, gotOrigins, want)
+			}
+		})
+	}
 }

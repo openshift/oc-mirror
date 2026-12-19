@@ -19,8 +19,8 @@ type (
 )
 
 var (
-	validationChecks       = []validationFunc{validateOperatorOptions, validateReleaseChannels, validateBlockedImages, validateReleasePlatformFields}
-	validationDeleteChecks = []validationDeleteFunc{validateOperatorOptionsDelete, validateReleaseChannelsDelete, validateReleaseTargetRepoDelete}
+	validationChecks       = []validationFunc{validateOperatorOptions, validateReleaseChannels, validateBlockedImages, validateReleasePlatformFields, validateHelmOptions}
+	validationDeleteChecks = []validationDeleteFunc{validateOperatorOptionsDelete, validateReleaseChannelsDelete, validateReleaseTargetRepoDelete, validateHelmOptionsDelete}
 )
 
 // Validate will check an ImagesetConfiguration for input errors.
@@ -228,4 +228,41 @@ func validateReleaseChannelsDelete(cfg *v2alpha1.DeleteImageSetConfiguration) er
 		channels.Insert(channel.Name)
 	}
 	return nil
+}
+
+func validateHelmOptions(cfg *v2alpha1.ImageSetConfiguration) []error {
+	return validateHelm(cfg.Mirror.Helm)
+}
+
+func validateHelmOptionsDelete(cfg *v2alpha1.DeleteImageSetConfiguration) error {
+	return errors.Join(validateHelm(cfg.Delete.Helm)...)
+}
+
+func validateHelm(helm v2alpha1.Helm) []error {
+	var errs []error
+	if !helm.SkipHooks.IsValid() {
+		errs = append(errs, fmt.Errorf(
+			"helm: invalid skipHooks value %q: must be one of %q, %q, or %q",
+			helm.SkipHooks, v2alpha1.HelmSkipHooksTest, v2alpha1.HelmSkipHooksNone, v2alpha1.HelmSkipHooksAll,
+		))
+	}
+	for _, chart := range helm.Local {
+		if !chart.SkipHooks.IsValid() {
+			errs = append(errs, fmt.Errorf(
+				"helm: local chart %q: invalid skipHooks value %q: must be one of %q, %q, or %q",
+				chart.Name, chart.SkipHooks, v2alpha1.HelmSkipHooksTest, v2alpha1.HelmSkipHooksNone, v2alpha1.HelmSkipHooksAll,
+			))
+		}
+	}
+	for _, repo := range helm.Repositories {
+		for _, chart := range repo.Charts {
+			if !chart.SkipHooks.IsValid() {
+				errs = append(errs, fmt.Errorf(
+					"helm: repository %q: chart %q: invalid skipHooks value %q: must be one of %q, %q, or %q",
+					repo.Name, chart.Name, chart.SkipHooks, v2alpha1.HelmSkipHooksTest, v2alpha1.HelmSkipHooksNone, v2alpha1.HelmSkipHooksAll,
+				))
+			}
+		}
+	}
+	return errs
 }
