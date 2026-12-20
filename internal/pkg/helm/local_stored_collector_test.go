@@ -863,6 +863,134 @@ func TestCreateIndexFileReturnsHTTPError(t *testing.T) {
 	assert.Equal(t, "https://example.test/charts/index.yaml", client.requestedURL)
 }
 
+func TestCreateTempFileCleanup(t *testing.T) {
+	lsc = &LocalStorageCollector{Log: clog.New("trace")}
+
+	cleanup, name, err := createTempFile(t.TempDir())
+	assert.NoError(t, err)
+	assert.FileExists(t, name)
+
+	cleanup()
+	assert.NoFileExists(t, name)
+}
+
+func TestCreateTempFileFailure(t *testing.T) {
+	lsc = &LocalStorageCollector{Log: clog.New("trace")}
+	dir := filepath.Join(t.TempDir(), "missing")
+
+	var cleanup func()
+	var name string
+	var err error
+	if !assert.NotPanics(t, func() {
+		cleanup, name, err = createTempFile(dir)
+	}) {
+		return
+	}
+
+	assert.Error(t, err)
+	assert.ErrorContains(t, err, dir)
+	assert.Empty(t, name)
+	if cleanup != nil {
+		assert.NotPanics(t, cleanup)
+	}
+}
+
+func TestHelmImageCollectorReturnsTempFileError(t *testing.T) {
+	log := clog.New("trace")
+	config := v2alpha1.ImageSetConfiguration{
+		ImageSetConfigurationSpec: v2alpha1.ImageSetConfigurationSpec{
+			Mirror: v2alpha1.Mirror{
+				Helm: v2alpha1.Helm{
+					Repositories: []v2alpha1.Repository{{Name: "example", URL: "https://example.test/charts"}},
+				},
+			},
+		},
+	}
+	for _, mode := range []string{mirror.MirrorToDisk, mirror.MirrorToMirror} {
+		t.Run(mode, func(t *testing.T) {
+			_, srcOpts := mirror.ImageSrcFlags(nil, nil, nil, "src-", "screds")
+			workingDir := filepath.Join(t.TempDir(), "missing")
+			opts := mirror.CopyOptions{
+				Mode:     mode,
+				Global:   &mirror.GlobalOptions{WorkingDir: workingDir},
+				SrcImage: srcOpts,
+			}
+
+			var collector CollectorInterface
+			if !assert.NotPanics(t, func() {
+				collector = New(log, config, opts, MockIndexDownloader{}, MockChartDownloader{}, MockHttpClient{})
+			}) {
+				return
+			}
+			assert.NotNil(t, collector)
+			_, err := collector.HelmImageCollector(context.Background())
+			assert.Error(t, err)
+			assert.ErrorContains(t, err, filepath.Join(workingDir, helmDir))
+		})
+	}
+
+	t.Run("local-only configuration does not create a temp file", func(t *testing.T) {
+		_, srcOpts := mirror.ImageSrcFlags(nil, nil, nil, "src-", "screds")
+		workingDir := filepath.Join(t.TempDir(), "missing")
+		opts := mirror.CopyOptions{
+			Mode:             mirror.MirrorToDisk,
+			Global:           &mirror.GlobalOptions{WorkingDir: workingDir},
+			LocalStorageFQDN: testLocalStorageFQDN,
+			SrcImage:         srcOpts,
+		}
+		localConfig := v2alpha1.ImageSetConfiguration{
+			ImageSetConfigurationSpec: v2alpha1.ImageSetConfigurationSpec{
+				Mirror: v2alpha1.Mirror{
+					Helm: v2alpha1.Helm{
+						Local: []v2alpha1.Chart{{
+							Name: "podinfo-local",
+							Path: filepath.Join(testChartsDataPath, "podinfo-5.0.0.tgz"),
+						}},
+					},
+				},
+			},
+		}
+
+		collector := New(log, localConfig, opts, MockIndexDownloader{}, MockChartDownloader{}, MockHttpClient{})
+		assert.NotNil(t, collector)
+		assert.NoDirExists(t, filepath.Join(workingDir, helmDir))
+		_, err := collector.HelmImageCollector(context.Background())
+		assert.NoError(t, err)
+	})
+
+	t.Run("empty configuration does not create a temp file", func(t *testing.T) {
+		_, srcOpts := mirror.ImageSrcFlags(nil, nil, nil, "src-", "screds")
+		workingDir := filepath.Join(t.TempDir(), "missing")
+		opts := mirror.CopyOptions{
+			Mode:     mirror.MirrorToMirror,
+			Global:   &mirror.GlobalOptions{WorkingDir: workingDir},
+			SrcImage: srcOpts,
+		}
+
+		collector := New(log, v2alpha1.ImageSetConfiguration{}, opts, MockIndexDownloader{}, MockChartDownloader{}, MockHttpClient{})
+		assert.NotNil(t, collector)
+		assert.NoDirExists(t, filepath.Join(workingDir, helmDir))
+		_, err := collector.HelmImageCollector(context.Background())
+		assert.NoError(t, err)
+	})
+
+	t.Run("disk-to-mirror skips temp-file creation", func(t *testing.T) {
+		_, srcOpts := mirror.ImageSrcFlags(nil, nil, nil, "src-", "screds")
+		workingDir := filepath.Join(t.TempDir(), "missing")
+		opts := mirror.CopyOptions{
+			Mode:             mirror.DiskToMirror,
+			Global:           &mirror.GlobalOptions{WorkingDir: workingDir},
+			LocalStorageFQDN: testLocalStorageFQDN,
+			Destination:      testDest,
+			SrcImage:         srcOpts,
+		}
+
+		collector := New(log, config, opts, nil, nil, nil)
+		assert.NotNil(t, collector)
+		assert.NoDirExists(t, filepath.Join(workingDir, helmDir))
+	})
+}
+
 // TestResolveChartPath verifies that resolveChartPath tolerates mismatches
 // between the version string in the ImageSetConfiguration and the "v" prefix
 // that a Helm repository may embed in its tarball filenames.
@@ -1275,4 +1403,41 @@ func TestHelmCopyBatchSameDigestDifferentTags(t *testing.T) {
 		assert.Equal(t, res[0].Source, res[1].Source, "both tags are read from the one shared cache entry")
 		assert.NotEqual(t, res[0].Destination, res[1].Destination, "both distinct tags must be recreated")
 	})
+}
+
+func TestPrepareM2DCollectionBuildsDownloaderAfterRepositoryConfig(t *testing.T) {
+	log := clog.New("trace")
+	workingDir, err := prepareFolder(t.TempDir())
+	assert.NoError(t, err)
+
+	config := v2alpha1.ImageSetConfiguration{
+		ImageSetConfigurationSpec: v2alpha1.ImageSetConfigurationSpec{
+			Mirror: v2alpha1.Mirror{
+				Helm: v2alpha1.Helm{
+					Repositories: []v2alpha1.Repository{{
+						Name: "example",
+						URL:  "https://example.test/charts",
+					}},
+				},
+			},
+		},
+	}
+	_, srcOpts := mirror.ImageSrcFlags(nil, nil, nil, "src-", "screds")
+	opts := mirror.CopyOptions{
+		Mode:     mirror.MirrorToDisk,
+		Global:   &mirror.GlobalOptions{WorkingDir: workingDir},
+		SrcImage: srcOpts,
+	}
+
+	collector := New(log, config, opts, MockIndexDownloader{}, nil, MockHttpClient{}).(*LocalStorageCollector)
+	err = collector.prepareM2DCollection()
+	assert.NoError(t, err)
+	assert.NotNil(t, collector.cleanup)
+
+	wrapper, ok := collector.Downloaders.chartDownloader.(*ChartDownloaderWrapper)
+	assert.True(t, ok, "prepareM2DCollection should build the default chart downloader")
+	assert.NotEmpty(t, wrapper.inner.RepositoryConfig, "default downloader must capture the temporary repository config")
+	assert.FileExists(t, wrapper.inner.RepositoryConfig)
+
+	collector.cleanup()
 }
