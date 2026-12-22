@@ -70,6 +70,10 @@ type CopyOptions struct {
 	SrcImage            *imageOptions
 	DestImage           *imageDestOptions
 	RetryOpts           *retry.Options
+	// RetryTimesExplicit is set when --retry-times was given on the command
+	// line. An explicit budget also retries failed signature-tag repairs
+	// (see retryOptionsFrom).
+	RetryTimesExplicit bool
 	// Log records signature-tag repair. Nil stays quiet.
 	Log                      clog.PluggableLoggerInterface
 	AdditionalTags           []string  // For docker-archive: destinations, in addition to the name:tag specified as destination, also add these

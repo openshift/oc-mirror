@@ -73,6 +73,24 @@ func TestMirrorCopyDoesNotRetryFailedSigstoreRepair(t *testing.T) {
 	assert.Len(t, mock.copied, 2, "a failed repair is not retried by the default classifier")
 }
 
+func TestMirrorCopyRetriesFailedSigstoreRepairWhenRetryTimesExplicit(t *testing.T) {
+	const tag = "sha256-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.sig"
+	src := consts.DockerProtocol + "registry.example/ns/repo:1.0"
+	dest := consts.DockerProtocol + "mirror.example/ns/repo:1.0"
+	expired := fmt.Errorf("writing signatures: copying signatures to %s:%s: unknown: Tag %s was deleted or has expired", dest, tag, tag)
+
+	mock := &sigstoreCopyMock{failImageWith: expired, failSig: true}
+	opts := sigstoreTestOptions(t)
+	opts.RetryOpts.MaxRetry = 5
+	opts.RetryTimesExplicit = true
+
+	err := New(mock, &mockMirrorDelete{}).Run(context.Background(), src, dest, "copy", opts)
+	require.Error(t, err)
+	assert.ErrorIs(t, err, errExpiredSignature)
+	// explicit budget: 1 + MaxRetry outer attempts, each one image copy plus one repair
+	assert.Len(t, mock.copied, 2*(1+opts.RetryOpts.MaxRetry), "an explicit --retry-times must retry a failed repair")
+}
+
 func sigstoreTestOptions(t *testing.T) *CopyOptions {
 	t.Helper()
 	global := &GlobalOptions{SecurePolicy: false, WorkingDir: t.TempDir()}

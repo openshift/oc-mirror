@@ -246,6 +246,18 @@ func retryOptionsFrom(opts *CopyOptions) *retry.Options {
 		ro = *opts.RetryOpts
 	}
 	ro.IsErrorRetryable = IsErrorRetryable
+	if opts.RetryTimesExplicit {
+		// retry.IfNecessary consults the classifier before the retry budget,
+		// so honoring an explicit --retry-times requires relaxing the
+		// fail-fast classification of a failed .sig tag repair: the repair
+		// runs inside the copy callback, so each outer attempt retries it.
+		ro.IsErrorRetryable = func(err error) bool {
+			if errors.Is(err, errExpiredSignature) {
+				return true
+			}
+			return IsErrorRetryable(err)
+		}
+	}
 	return &ro
 }
 

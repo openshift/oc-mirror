@@ -17,9 +17,9 @@ import (
 )
 
 // errExpiredSignature is returned after the .sig tag repair fails or gives up.
-// It is not retryable on the default path: another read of the same tag will
-// fail the same way. An explicit --retry-times still retries it, because that
-// flag replaces this classifier.
+// It is not retryable by default: a copy that failed to repair would re-read
+// the same dead tag. An explicit --retry-times does retry it (retryOptionsFrom
+// relaxes the classifier for it), so each outer attempt runs a fresh repair.
 var errExpiredSignature = errors.New("destination signature tag expired")
 
 const maxSigstoreRepairAttempts = 8
@@ -85,7 +85,7 @@ func repairExpiredSigstoreTag(o *Mirror, ctx context.Context, src, dest string, 
 // copySigstoreTag copies one signature attachment tag from the source
 // repository to the destination using a permissive policy. RemoveSignatures is
 // set so copying the attachment does not recurse into signature handling.
-func (o *Mirror) copySigstoreTag(ctx context.Context, src, dest, tag string, sourceCtx, destinationCtx *types.SystemContext) error {
+func (o *Mirror) copySigstoreTag(ctx context.Context, src, dest, tag string, sourceCtx, destinationCtx *types.SystemContext) (retErr error) {
 	srcRef, err := alltransports.ParseImageName(src)
 	if err != nil {
 		return err
@@ -126,7 +126,9 @@ func (o *Mirror) copySigstoreTag(ctx context.Context, src, dest, tag string, sou
 		return err
 	}
 	defer func() {
-		_ = policyContext.Destroy()
+		if err := policyContext.Destroy(); err != nil {
+			retErr = NoteCloseFailure(retErr, "tearing down policy context for signature copy", err)
+		}
 	}()
 
 	_, err = o.mc.CopyImage(ctx, policyContext, destSigRef, srcSigRef, &copy.Options{
