@@ -278,6 +278,7 @@ func (o *DeleteSchema) RunDelete(cmd *cobra.Command) error {
 		err = o.deleteImages()
 	}
 	if err != nil {
+		logResourceUse(o.Log, startUsage, usageErr, time.Since(startTime))
 		return err
 	}
 
@@ -286,7 +287,8 @@ func (o *DeleteSchema) RunDelete(cmd *cobra.Command) error {
 	if o.Opts.Global.ForceCacheDelete {
 		// finally execute the garbage collector
 		// this will delete all relevant blobs
-		if err := o.startLocalRegistryGarbageCollect(); err != nil {
+		if err = o.startLocalRegistryGarbageCollect(); err != nil {
+			logResourceUse(o.Log, startUsage, usageErr, time.Since(startTime))
 			return err
 		}
 	}

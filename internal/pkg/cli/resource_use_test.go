@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -37,6 +38,17 @@ func TestLogResourceUse(t *testing.T) {
 		t.Fatalf("infos = %v", logger.infos)
 	}
 	if !strings.Contains(logger.infos[0], "resource use") || !strings.Contains(logger.infos[0], "max memory") || !strings.Contains(logger.infos[0], "cpu ") {
+		t.Fatalf("resource summary = %q", logger.infos[0])
+	}
+}
+
+func TestLogResourceUseWithoutStartSample(t *testing.T) {
+	logger := &captureLogger{}
+	logResourceUse(logger, resources.Usage{}, errors.New("start failed"), time.Second)
+	if len(logger.warns) != 1 {
+		t.Fatalf("warnings = %v", logger.warns)
+	}
+	if len(logger.infos) != 1 || !strings.Contains(logger.infos[0], "cpu average unavailable") || strings.Contains(logger.infos[0], "%") {
 		t.Fatalf("resource summary = %q", logger.infos[0])
 	}
 }

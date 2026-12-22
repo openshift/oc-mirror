@@ -682,10 +682,12 @@ func logResourceUse(logger clog.PluggableLoggerInterface, start resources.Usage,
 		logger.Warn("unable to read CPU and memory use: %v", err)
 		return
 	}
-	if startErr == nil {
-		usage = usage.Sub(start)
+	if startErr != nil {
+		logger.Warn("unable to read starting CPU and memory use: %v", startErr)
+		logger.Info("resource use    : %s", resources.FormatWithoutCPU(usage))
+		return
 	}
-	logger.Info("resource use    : %s", resources.Format(usage, elapsed))
+	logger.Info("resource use    : %s", resources.Format(usage.Sub(start), elapsed))
 }
 
 // setupLocalRegistryConfig - private function to parse registry config

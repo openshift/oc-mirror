@@ -55,6 +55,15 @@ func TestMaxRSSBytes(t *testing.T) {
 	}
 }
 
+func TestFormatWithoutCPU(t *testing.T) {
+	t.Parallel()
+	got := FormatWithoutCPU(Usage{MaxMemoryBytes: 80 * 1024 * 1024})
+	want := "cpu average unavailable, max memory 80 MiB"
+	if got != want {
+		t.Fatalf("FormatWithoutCPU() = %q, want %q", got, want)
+	}
+}
+
 func TestUsageSub(t *testing.T) {
 	t.Parallel()
 	start := Usage{MaxMemoryBytes: 10, User: time.Second, System: 2 * time.Second}

@@ -19,7 +19,7 @@ type Usage struct {
 func ProcessUsage() (Usage, error) {
 	var usage unix.Rusage
 	if err := unix.Getrusage(unix.RUSAGE_SELF, &usage); err != nil {
-		return Usage{}, err
+		return Usage{}, fmt.Errorf("read process resource use: %w", err)
 	}
 	return Usage{
 		MaxMemoryBytes: maxRSSBytes(usage.Maxrss, runtime.GOOS),
@@ -43,6 +43,11 @@ func (usage Usage) Sub(start Usage) Usage {
 		memory = start.MaxMemoryBytes
 	}
 	return Usage{MaxMemoryBytes: memory, User: user, System: system}
+}
+
+// FormatWithoutCPU reports peak memory when the CPU average cannot be calculated.
+func FormatWithoutCPU(usage Usage) string {
+	return fmt.Sprintf("cpu average unavailable, max memory %s", formatBytes(usage.MaxMemoryBytes))
 }
 
 // Format returns the resource summary printed at the end of an oc-mirror command.
