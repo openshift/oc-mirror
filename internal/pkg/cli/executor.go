@@ -57,6 +57,7 @@ import (
 	"github.com/openshift/oc-mirror/v2/internal/pkg/operator"
 	"github.com/openshift/oc-mirror/v2/internal/pkg/registriesd"
 	"github.com/openshift/oc-mirror/v2/internal/pkg/release"
+	"github.com/openshift/oc-mirror/v2/internal/pkg/resources"
 	"github.com/openshift/oc-mirror/v2/internal/pkg/skipped"
 	"github.com/openshift/oc-mirror/v2/internal/pkg/spinners"
 	"github.com/openshift/oc-mirror/v2/internal/pkg/version"
@@ -650,6 +651,7 @@ func (o *ExecutorSchema) Complete(args []string) error {
 func (o *ExecutorSchema) Run(cmd *cobra.Command, args []string) error {
 	var err error
 
+	startUsage, usageErr := resources.ProcessUsage()
 	startTime := time.Now()
 	go o.startLocalRegistry()
 
@@ -664,10 +666,26 @@ func (o *ExecutorSchema) Run(cmd *cobra.Command, args []string) error {
 
 	o.stopLocalRegistry(cmd.Context())
 
-	o.Log.Info("mirror time     : %v", time.Since(startTime))
+	// Covers mirror-to-disk, disk-to-mirror, mirror-to-mirror, and --dry-run.
+	// DryRun returns to this function, so a dry run prints the same summary.
+	elapsed := time.Since(startTime)
+	o.Log.Info("mirror time     : %v", elapsed)
+	logResourceUse(o.Log, startUsage, usageErr, elapsed)
 	o.Log.Info(emoji.WavingHandSign + " Goodbye, thank you for using oc-mirror")
 
 	return err
+}
+
+func logResourceUse(logger clog.PluggableLoggerInterface, start resources.Usage, startErr error, elapsed time.Duration) {
+	usage, err := resources.ProcessUsage()
+	if err != nil {
+		logger.Warn("unable to read CPU and memory use: %v", err)
+		return
+	}
+	if startErr == nil {
+		usage = usage.Sub(start)
+	}
+	logger.Info("resource use    : %s", resources.Format(usage, elapsed))
 }
 
 // setupLocalRegistryConfig - private function to parse registry config

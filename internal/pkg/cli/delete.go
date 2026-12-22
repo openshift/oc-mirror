@@ -33,6 +33,7 @@ import (
 	"github.com/openshift/oc-mirror/v2/internal/pkg/mirror"
 	"github.com/openshift/oc-mirror/v2/internal/pkg/operator"
 	"github.com/openshift/oc-mirror/v2/internal/pkg/release"
+	"github.com/openshift/oc-mirror/v2/internal/pkg/resources"
 	"github.com/openshift/oc-mirror/v2/internal/pkg/signature"
 )
 
@@ -262,6 +263,7 @@ func (o *DeleteSchema) CompleteDelete(args []string) error {
 
 // RunDelete - cobra run
 func (o *DeleteSchema) RunDelete(cmd *cobra.Command) error {
+	startUsage, usageErr := resources.ProcessUsage()
 	startTime := time.Now()
 	o.Log.Debug("config %v", o.Config)
 	o.Log.Debug(startMessage, o.Opts.Global.Port)
@@ -289,6 +291,7 @@ func (o *DeleteSchema) RunDelete(cmd *cobra.Command) error {
 		}
 	}
 
+	logResourceUse(o.Log, startUsage, usageErr, time.Since(startTime))
 	o.Log.Info(emoji.WavingHandSign + " Goodbye, thank you for using oc-mirror")
 
 	return nil
