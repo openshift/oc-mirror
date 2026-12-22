@@ -11,6 +11,7 @@ import (
 
 	"github.com/google/uuid"
 	imgspecv1 "github.com/opencontainers/image-spec/specs-go/v1"
+	clog "github.com/openshift/oc-mirror/v2/internal/pkg/log"
 	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
@@ -64,11 +65,13 @@ type GlobalOptions struct {
 }
 
 type CopyOptions struct {
-	Global                   *GlobalOptions
-	DeprecatedTLSVerify      *DeprecatedTLSVerifyOption
-	SrcImage                 *imageOptions
-	DestImage                *imageDestOptions
-	RetryOpts                *retry.Options
+	Global              *GlobalOptions
+	DeprecatedTLSVerify *DeprecatedTLSVerifyOption
+	SrcImage            *imageOptions
+	DestImage           *imageDestOptions
+	RetryOpts           *retry.Options
+	// Log records signature-tag repair. Nil stays quiet.
+	Log                      clog.PluggableLoggerInterface
 	AdditionalTags           []string  // For docker-archive: destinations, in addition to the name:tag specified as destination, also add these
 	RemoveSignatures         bool      // Do not copy signatures from the source image
 	RemoveOciArtifacts       string    // Empty disables removal; "all" excludes supported artifact children before copying
