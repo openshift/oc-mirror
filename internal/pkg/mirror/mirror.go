@@ -374,6 +374,17 @@ func classifyMessage(err error) retryDecision {
 	msg := err.Error()
 
 	if status, ok := leadingHTTPStatus(msg); ok {
+		// A 4xx whose response body is not an errcode payload is not an
+		// authoritative registry verdict: c/image renders these message
+		// shapes only for bodies that failed to parse as errcode JSON, the
+		// shape produced by proxy fronts minting an error page over a
+		// failing upstream. Registries report permanent 4xx as typed
+		// errcodes, which classifyRegistryError decides unchanged. A
+		// fabricated 4xx deserves the retry budget like the 5xx it
+		// usually launders.
+		if status >= http.StatusBadRequest && status < http.StatusInternalServerError && nonErrcodeBodyRE.MatchString(msg) {
+			return retryable
+		}
 		return classifyHTTPStatus(status)
 	}
 
@@ -517,6 +528,25 @@ func leadingHTTPStatus(msg string) (statusCode int, ok bool) {
 	code, _ := strconv.Atoi(matches[1])
 	return code, true
 }
+
+// nonErrcodeBodyRE matches the messages with which c/image reports an HTTP
+// status whose response body is known not to be the errcode JSON payload a
+// conformant registry returns:
+//
+//   - the "error parsing HTTP N response body" message of the unexported
+//     *docker.unexpectedHTTPResponseError, whose body failed to parse as an
+//     errcode.Errors slice by construction, and
+//   - the StatusCode: N, "..." rewrap that registryHTTPResponseToError
+//     applies exactly to that failed-parse error.
+//
+// A 4xx delivered with such a body was not a registry's verdict about the
+// content: registries report permanent failures as typed errcodes (decided
+// by classifyRegistryError), while this shape comes from something that
+// cannot speak the registry protocol at all - typically a proxy front
+// minting an HTML error page over a failing upstream.
+var nonErrcodeBodyRE = regexp.MustCompile(
+	`^(?:error parsing HTTP [1-5][0-9]{2} response body:|StatusCode: [1-5][0-9]{2}, ")`,
+)
 
 // check exists - checks if image exists
 func (o *Mirror) Check(ctx context.Context, image string, opts *CopyOptions, asCopySrc bool) (bool, error) {

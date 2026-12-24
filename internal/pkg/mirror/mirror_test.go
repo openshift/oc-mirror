@@ -473,6 +473,25 @@ func TestIsErrorRetryable(t *testing.T) {
 			retryable: false,
 		},
 		{
+			// #1705: a 4xx fabricated by a proxy front over a failing
+			// upstream. Both message shapes are what c/image uses to report
+			// a body that failed errcode parsing; neither is an
+			// authoritative registry verdict on the content.
+			name:      "404 with an unparseable HTML body is retryable",
+			err:       errors.New(`error parsing HTTP 404 response body: invalid character '<' looking for beginning of value: "<html>` + `\r\n` + `<head><title>404 Not Found</title></head>"`),
+			retryable: true,
+		},
+		{
+			name:      "404 with a quoted HTML body is retryable",
+			err:       errors.New(`StatusCode: 404, "<html>` + `\r\n` + `<head><title>404 Not Found</title></head>"...`),
+			retryable: true,
+		},
+		{
+			name:      "wrapped 404 with a quoted HTML body is retryable",
+			err:       fmt.Errorf("writing signatures: fetching blob: %w", errors.New(`StatusCode: 404, "<html>"`)),
+			retryable: true,
+		},
+		{
 			name:      "context deadline exceeded is retryable",
 			err:       context.DeadlineExceeded,
 			retryable: true,
@@ -727,10 +746,13 @@ func TestIsErrorRetryable(t *testing.T) {
 			// Multi-error wraps are invisible to errors.Unwrap; the walk
 			// descends into the first element, the decisive error - the
 			// shape oc-mirror's artifactfilter produces with errors.Join
-			// of the copy error and the source Close error.
+			// of the copy error and the source Close error. The first
+			// element uses the status-only shape: the quoted-body shape
+			// became retryable in #1705 and no longer demonstrates the
+			// fail-fast direction.
 			name: "joined error is classified by its first element",
 			err: errors.Join(
-				fmt.Errorf("StatusCode: %d, %q", http.StatusNotFound, "Not Found"),
+				docker.UnexpectedHTTPStatusError{StatusCode: http.StatusNotFound},
 				errors.New("error closing source: file already closed")),
 			retryable: false,
 		},
@@ -761,19 +783,18 @@ func TestIsErrorRetryable(t *testing.T) {
 			retryable: false,
 		},
 		{
-			// The masking direction that fails fast: the mirror failed
-			// transiently (500) while the primary's unparsed response was a
-			// definitive 404. The mirror-fallback wrapper is an enclosing
-			// level whose quoted text never decides; the deepest cause is
-			// the primary's own error, which leads with the 404 and fails
-			// fast - a flaky mirror cannot turn a genuinely missing image
-			// into retries spent on every image of a large set.
-			name: "mirror 500 does not mask the primary's unparsed 404",
+			// Since #1705 this direction retries: the primary's unparsed
+			// 404 is no longer a definitive verdict (a proxy-fabricated
+			// status is indistinguishable from a genuinely missing image
+			// at message level), so the image gets its bounded retry
+			// budget. The fail-fast direction for genuinely missing
+			// content is carried by the typed errcode case above.
+			name: "primary unparsed 404 retries even beside a mirror 500",
 			err: fmt.Errorf("(Mirrors also failed: [%s]): %s: %w",
 				`cache.company.local: StatusCode: 500, "Internal Server Error"`,
 				"registry.redhat.io/example/image:latest",
 				errors.New(`StatusCode: 404, "Not Found"`)),
-			retryable: false,
+			retryable: true,
 		},
 		{
 			// c/image's fallback wrappers quote the failures of endpoints it
@@ -937,32 +958,36 @@ func TestIsErrorRetryable(t *testing.T) {
 			retryable: false,
 		},
 		{
-			// A 404 whose body could not be parsed as an errcode payload:
-			// c/image rewraps its unexported *unexpectedHTTPResponseError as
-			// 'StatusCode: %d, %q' while keeping it in the chain, so the
-			// message of the wrapped cause must be matched too.
-			name: "unparsed HTTP 404 response body is not retryable",
+			// #1705 reverses the original #1690 ruling on unparsed-body
+			// 4xx responses: the HTML/plain-text bodies come from proxy
+			// fronts, not from the registry, and the field showed a
+			// fabricated 404 over a flaky upstream killing images with
+			// zero retries while the same endpoint's genuine 500s were
+			// retried and recovered.
+			name: "unparsed HTTP 404 response body is retryable",
 			err: fmt.Errorf("reading manifest in registry: %w",
 				fmt.Errorf("StatusCode: %d, %q%.0w", http.StatusNotFound, "Not found",
 					errors.New("error parsing HTTP 404 response body: invalid character 'N' looking for beginning of value: \"Not found\""))),
-			retryable: false,
+			retryable: true,
 		},
 		{
 			// An unparsed 403, as returned by reverse proxies and WAFs in
-			// front of a registry (HTML/plain-text body). The status is only
-			// recoverable from the "StatusCode: %d, %q" rewrap.
-			name: "unparsed HTTP 403 response body is not retryable",
+			// front of a registry (HTML/plain-text body): this is not an
+			// authoritative registry verdict either (#1705). A genuine
+			// WAF block now costs the bounded retry budget, never a wrong
+			// result.
+			name: "unparsed HTTP 403 response body is retryable",
 			err: fmt.Errorf("writing blob: initiating layer upload in registry: %w",
 				fmt.Errorf("StatusCode: %d, %q%.0w", http.StatusForbidden, "<html>403 Forbidden</html>",
 					errors.New("error parsing HTTP 403 response body: invalid character '<' looking for beginning of value: \"<html>403 Forbidden</html>\""))),
-			retryable: false,
+			retryable: true,
 		},
 		{
-			// The raw unparsed-body shape without the rewrap must be matched
-			// as well, via its own message.
-			name:      "raw unparsed HTTP 403 response body is not retryable",
+			// The raw unparsed-body shape without the rewrap is matched
+			// the same way (#1705).
+			name:      "raw unparsed HTTP 403 response body is retryable",
 			err:       errors.New("error parsing HTTP 403 response body: invalid character '<' looking for beginning of value: \"<html>403 Forbidden</html>\""),
-			retryable: false,
+			retryable: true,
 		},
 		{
 			// An unparsed 401 stays retryable, consistent with the parsed
