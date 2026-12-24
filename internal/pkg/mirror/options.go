@@ -64,11 +64,15 @@ type GlobalOptions struct {
 }
 
 type CopyOptions struct {
-	Global                   *GlobalOptions
-	DeprecatedTLSVerify      *DeprecatedTLSVerifyOption
-	SrcImage                 *imageOptions
-	DestImage                *imageDestOptions
-	RetryOpts                *retry.Options
+	Global              *GlobalOptions
+	DeprecatedTLSVerify *DeprecatedTLSVerifyOption
+	SrcImage            *imageOptions
+	DestImage           *imageDestOptions
+	RetryOpts           *retry.Options
+	// RetryTimesExplicit is set when --retry-times was given on the command
+	// line, so the retry policy can tell an operator-requested budget from
+	// the default (see configureAuthBlipWindow).
+	RetryTimesExplicit       bool
 	AdditionalTags           []string  // For docker-archive: destinations, in addition to the name:tag specified as destination, also add these
 	RemoveSignatures         bool      // Do not copy signatures from the source image
 	RemoveOciArtifacts       string    // Empty disables removal; "all" excludes supported artifact children before copying
