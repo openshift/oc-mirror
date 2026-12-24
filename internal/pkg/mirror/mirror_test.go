@@ -398,6 +398,7 @@ func TestIsErrorRetryable(t *testing.T) {
 	// while the window is open the same error is retryable, as
 	// TestAuthBlipWindow covers (#1706).
 	firstAuthRejection.Store(time.Now().Add(-(authBlipWindow() + time.Second)).UnixNano())
+	consecutiveCopyFailures.Store(0)
 
 	tests := []struct {
 		name      string
@@ -1006,6 +1007,7 @@ func TestIsErrorRetryable(t *testing.T) {
 // credentials still fail fast once the window elapses without a successful
 // copy to reset it (#1677).
 func TestAuthBlipWindow(t *testing.T) {
+	t.Cleanup(func() { firstAuthRejection.Store(0) })
 	authErr := fmt.Errorf("trying to reuse blob: %w", docker.ErrUnauthorizedForCredentials{
 		Err: errcode.Error{Code: errcode.ErrorCodeUnauthorized, Message: "Username not found"},
 	})
@@ -1060,6 +1062,52 @@ func TestAuthBlipWindow(t *testing.T) {
 		// the full exponential chain of 12 retries: 2^12-1 seconds plus
 		// jitter headroom.
 		assert.Equal(t, 4095*time.Second*11/10, authBlipWindow())
+	})
+}
+
+// TestDegradedRunRescue covers #1707: during a degraded run (many
+// consecutive failed copy attempts, nothing succeeding), verdict-derived
+// permanent classifications become retryable, while errors that waiting
+// cannot fix stay permanent.
+func TestDegradedRunRescue(t *testing.T) {
+	t.Cleanup(func() { consecutiveCopyFailures.Store(0) })
+	rawForbidden := docker.UnexpectedHTTPStatusError{StatusCode: http.StatusForbidden}
+	manifestUnknown := fmt.Errorf("reading manifest: %w",
+		errcode.Error{Code: errcodev2.ErrorCodeManifestUnknown, Message: "manifest unknown"})
+
+	t.Run("healthy run keeps verdict permanents fail-fast", func(t *testing.T) {
+		consecutiveCopyFailures.Store(0)
+		assert.False(t, IsErrorRetryable(rawForbidden))
+		assert.False(t, IsErrorRetryable(manifestUnknown))
+	})
+
+	t.Run("degraded run retries verdict permanents", func(t *testing.T) {
+		consecutiveCopyFailures.Store(maxHealthyRunFailures)
+		assert.True(t, IsErrorRetryable(rawForbidden))
+		assert.True(t, IsErrorRetryable(manifestUnknown))
+	})
+
+	t.Run("errors waiting cannot fix stay permanent while degraded", func(t *testing.T) {
+		consecutiveCopyFailures.Store(maxHealthyRunFailures)
+		assert.False(t, IsErrorRetryable(fmt.Errorf("pinging container registry: %w",
+			&tls.CertificateVerificationError{Err: x509.UnknownAuthorityError{}})))
+		assert.False(t, IsErrorRetryable(fmt.Errorf("writing blob to file: %w",
+			&fs.PathError{Op: "write", Path: "/workspace/layer.tar", Err: syscall.ENOSPC})))
+		assert.False(t, IsErrorRetryable(fmt.Errorf("wrapped: %w", context.Canceled)))
+	})
+
+	t.Run("a success clears the degradation", func(t *testing.T) {
+		consecutiveCopyFailures.Store(maxHealthyRunFailures)
+		noteCopyOutcome(nil)
+		assert.False(t, IsErrorRetryable(rawForbidden))
+	})
+
+	t.Run("failures accumulate into degradation", func(t *testing.T) {
+		consecutiveCopyFailures.Store(0)
+		for range maxHealthyRunFailures {
+			noteCopyOutcome(errors.New("copy failed"))
+		}
+		assert.True(t, IsErrorRetryable(rawForbidden))
 	})
 }
 

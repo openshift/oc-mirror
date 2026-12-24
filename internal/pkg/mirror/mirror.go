@@ -301,10 +301,26 @@ func IsErrorRetryable(err error) bool {
 	}
 
 	if decision := classifyRegistryError(err); decision != unknown {
+		if decision == permanent && isRunDegraded() {
+			// #1707: while the run is degraded (no copy succeeded for
+			// maxHealthyRunFailures consecutive attempts), a registry
+			// verdict cannot be told apart from a registry outage, and
+			// fail-fast would kill every image of a multi-day run within
+			// minutes. The image gets its own bounded retry budget
+			// instead: it recovers when the registry does, and a registry
+			// that stays down still fails every subsequent image, so the
+			// run ends.
+			return true
+		}
 		return decision == retryable
 	}
 
-	return classifyMessage(err) != permanent
+	decision := classifyMessage(err)
+	if decision == permanent {
+		// #1707: the same rescue for message-level verdicts.
+		return isRunDegraded()
+	}
+	return true
 }
 
 func classifyRegistryError(err error) retryDecision {
@@ -541,7 +557,34 @@ func authRejectionWithinBlipWindow() bool {
 func noteCopyOutcome(err error) {
 	if err == nil {
 		firstAuthRejection.Store(0)
+		consecutiveCopyFailures.Store(0)
+		return
 	}
+	consecutiveCopyFailures.Add(1)
+}
+
+// maxHealthyRunFailures bounds the number of consecutive failed image-copy
+// attempts a healthy run can still explain as isolated bad images among
+// successes - even each of them burning a long retry chain. At or above this
+// many consecutive failures, nothing has succeeded for a very long stretch
+// and the run is degraded: a registry, proxy or network outage that no
+// individual image can tell apart from a permanent verdict on its own
+// content (#1707).
+//
+// While degraded, the verdict-derived permanent classifications in
+// IsErrorRetryable become retryable, bounded by each image's own
+// --retry-times budget. Errors that no waiting can fix (cancellation,
+// certificate and transport misconfiguration, trust-policy rejections,
+// local disk conditions, the expired auth blip window of #1706) keep their
+// zero-retry classification unconditionally.
+const maxHealthyRunFailures = 256
+
+var consecutiveCopyFailures atomic.Uint64
+
+// isRunDegraded reports whether the run has failed so many consecutive copy
+// attempts that no verdict-shaped error can be trusted as terminal.
+func isRunDegraded() bool {
+	return consecutiveCopyFailures.Load() >= maxHealthyRunFailures
 }
 
 // isLocalDiskError reports whether err is a deterministic local filesystem
