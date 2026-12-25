@@ -12,7 +12,9 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
+	"time"
 
 	"github.com/distribution/reference"
 	"github.com/docker/distribution/registry/api/errcode"
@@ -209,20 +211,24 @@ func (o *Mirror) copy(ctx context.Context, src, dest string, opts *CopyOptions) 
 
 	//nolint:wrapcheck // context will be added by the calling function
 	return retry.IfNecessary(ctx, func() error {
-		manifestBytes, err := o.mc.CopyImage(ctx, policyContext, destRef, srcRef, co)
-		if err != nil {
-			return err
-		}
-		if opts.DigestFile != "" {
-			manifestDigest, err := manifest.Digest(manifestBytes)
+		err := func() error {
+			manifestBytes, err := o.mc.CopyImage(ctx, policyContext, destRef, srcRef, co)
 			if err != nil {
 				return err
 			}
-			if err = os.WriteFile(opts.DigestFile, []byte(manifestDigest.String()), 0644); err != nil {
-				return fmt.Errorf("failed to write digest to file %q: %w", opts.DigestFile, err)
+			if opts.DigestFile != "" {
+				manifestDigest, err := manifest.Digest(manifestBytes)
+				if err != nil {
+					return err
+				}
+				if err = os.WriteFile(opts.DigestFile, []byte(manifestDigest.String()), 0644); err != nil {
+					return fmt.Errorf("failed to write digest to file %q: %w", opts.DigestFile, err)
+				}
 			}
-		}
-		return nil
+			return nil
+		}()
+		noteCopyOutcome(err)
+		return err
 	}, retryOptionsFrom(opts))
 }
 
@@ -235,6 +241,12 @@ func retryOptionsFrom(opts *CopyOptions) *retry.Options {
 		ro = *opts.RetryOpts
 	}
 	ro.IsErrorRetryable = IsErrorRetryable
+	if opts.RetryTimesExplicit {
+		// An explicit --retry-times is the operator's authority on how
+		// long retrying may take: size the auth blip window to the full
+		// span of that chain (see configureAuthBlipWindow).
+		configureAuthBlipWindow(ro.MaxRetry)
+	}
 	return &ro
 }
 
@@ -267,6 +279,18 @@ func IsErrorRetryable(err error) bool {
 		// The run was interrupted; retrying would only fight the cancellation.
 		// The retry loop itself also returns as soon as the context is done.
 		return false
+	case isAuthRejection(err):
+		// The token endpoint rejected the credentials themselves
+		// ("unable to retrieve auth token: invalid username/password",
+		// #1677). Resending identical credentials cannot change that
+		// answer when they are genuinely wrong - but the field shows
+		// token endpoints rejecting valid credentials transiently,
+		// mid-run (#1706). Admit the error while the run is inside the
+		// blip window opened by the first rejection since the last
+		// successful copy: an isolated blip recovers, while unusable
+		// credentials see the window elapse without a reset and
+		// #1677's fail-fast returns.
+		return authRejectionWithinBlipWindow()
 	case isDeterministicRejection(err):
 		// Typed errors reporting that the request or its configuration
 		// deterministically cannot succeed
@@ -277,10 +301,26 @@ func IsErrorRetryable(err error) bool {
 	}
 
 	if decision := classifyRegistryError(err); decision != unknown {
+		if decision == permanent && isRunDegraded() {
+			// #1707: while the run is degraded (no copy succeeded for
+			// maxHealthyRunFailures consecutive attempts), a registry
+			// verdict cannot be told apart from a registry outage, and
+			// fail-fast would kill every image of a multi-day run within
+			// minutes. The image gets its own bounded retry budget
+			// instead: it recovers when the registry does, and a registry
+			// that stays down still fails every subsequent image, so the
+			// run ends.
+			return true
+		}
 		return decision == retryable
 	}
 
-	return classifyMessage(err) != permanent
+	decision := classifyMessage(err)
+	if decision == permanent {
+		// #1707: the same rescue for message-level verdicts.
+		return isRunDegraded()
+	}
+	return true
 }
 
 func classifyRegistryError(err error) retryDecision {
@@ -387,21 +427,17 @@ func classifyMessage(err error) retryDecision {
 // isDeterministicRejection reports whether err is one of the typed errors
 // with which the participating libraries report that the request or its
 // configuration deterministically cannot succeed. Resending an identical
-// request evaluates the same checks and fails identically.
+// request evaluates the same checks and fails identically. Rejected-login
+// errors are deliberately absent: they get the blip-window budget of
+// IsErrorRetryable (#1706) instead of a terminal rejection.
 func isDeterministicRejection(err error) bool {
 	var (
-		authError            docker.ErrUnauthorizedForCredentials
 		certVerifyError      *tls.CertificateVerificationError
 		manifestTypeRejected types.ManifestTypeRejectedError
 		policyRejected       signature.PolicyRequirementError
 		invalidSignature     signature.InvalidSignatureError
 	)
 	switch {
-	case errors.As(err, &authError):
-		// The token endpoint rejected the credentials themselves
-		// ("unable to retrieve auth token: invalid username/password", #1677).
-		// Resending identical credentials cannot change that answer.
-		return true
 	case errors.As(err, &certVerifyError):
 		// Certificate verification failures (unknown CA, self-signed
 		// certificate, hostname mismatch) are deterministic misconfiguration:
@@ -434,6 +470,121 @@ func isDeterministicRejection(err error) bool {
 	default:
 		return false
 	}
+}
+
+// isAuthRejection reports whether err is the typed error with which c/image
+// reports that the token endpoint rejected the credentials themselves
+// ("unable to retrieve auth token: invalid username/password").
+func isAuthRejection(err error) bool {
+	var authError docker.ErrUnauthorizedForCredentials
+	return errors.As(err, &authError)
+}
+
+// The auth blip window bounds how long a rejected-login error stays
+// retryable, counted from the first one observed since the last successful
+// image copy. A token service that is briefly broken (restart,
+// identity-backend cache miss) recovers inside the window, and the affected
+// images retry through it; genuinely unusable credentials produce no
+// successful copy to reset the window, and rejections stop being retried
+// once it elapses - restoring #1677's fail-fast.
+//
+// With an explicit --retry-times, the window is sized to the full span of
+// that retry chain instead: retry.IfNecessary's exponential backoff spends
+// MaxRetry retries over 2^MaxRetry-1 seconds (up to ten percent more under
+// jitter), and a window shorter than that would end the very retry chains
+// the operator asked for before their last attempt - while a longer one
+// would outlive the patience the flag expresses. The operator's number is
+// the authority; the default below applies only to unconfigured budgets.
+// Deriving the window from the budget also keeps the answer a wall-clock
+// one, which is what the question ("blip or broken credentials?") is
+// measured in: a count of retry events would map to wildly different
+// runtimes because the backoff delays grow exponentially.
+const (
+	defaultAuthBlipWindow = 10 * time.Minute
+	maxAuthBlipWindow     = 24 * time.Hour
+)
+
+var authBlipWindowNanos atomic.Int64
+
+// authBlipWindow returns the configured blip window.
+func authBlipWindow() time.Duration {
+	if d := authBlipWindowNanos.Load(); d > 0 {
+		return time.Duration(d)
+	}
+	return defaultAuthBlipWindow
+}
+
+// configureAuthBlipWindow sizes the blip window to the full span of
+// maxRetry exponential retries plus jitter headroom, clamped to a day.
+// retryOptionsFrom calls it only for an explicit --retry-times budget;
+// anything else leaves the default window in place.
+func configureAuthBlipWindow(maxRetry int) {
+	if maxRetry <= 0 {
+		return
+	}
+	window := maxAuthBlipWindow
+	// 2^20 seconds already exceeds the clamp; stop before shift overflow.
+	if maxRetry < 20 {
+		window = (time.Duration(1)<<uint(maxRetry) - 1) * time.Second * 11 / 10
+		if window > maxAuthBlipWindow {
+			window = maxAuthBlipWindow
+		}
+	}
+	authBlipWindowNanos.Store(int64(window))
+}
+
+// firstAuthRejection holds the unix-nanosecond time of the first
+// rejected-login error since the last successful image copy (0: none).
+var firstAuthRejection atomic.Int64
+
+// authRejectionWithinBlipWindow records one rejected-login error and reports
+// whether the run is still inside the blip window.
+func authRejectionWithinBlipWindow() bool {
+	now := time.Now()
+	prev := firstAuthRejection.Load()
+	if prev == 0 {
+		// First rejection since the last success: open the window.
+		firstAuthRejection.CompareAndSwap(0, now.UnixNano())
+		return true
+	}
+	return now.Sub(time.Unix(0, prev)) <= authBlipWindow()
+}
+
+// noteCopyOutcome records the result of one image-copy attempt for the
+// run-scoped retry budgets. A success proves that the credentials and the
+// registry work, and clears the consecutive state, so the budgets measure
+// consecutive trouble rather than total trouble.
+func noteCopyOutcome(err error) {
+	if err == nil {
+		firstAuthRejection.Store(0)
+		consecutiveCopyFailures.Store(0)
+		return
+	}
+	consecutiveCopyFailures.Add(1)
+}
+
+// maxHealthyRunFailures bounds the number of consecutive failed image-copy
+// attempts a healthy run can still explain as isolated bad images among
+// successes - even each of them burning a long retry chain. At or above this
+// many consecutive failures, nothing has succeeded for a very long stretch
+// and the run is degraded: a registry, proxy or network outage that no
+// individual image can tell apart from a permanent verdict on its own
+// content (#1707).
+//
+// While degraded, the verdict-derived permanent classifications in
+// IsErrorRetryable become retryable, bounded by each image's own
+// --retry-times budget. Errors that no waiting can fix (cancellation,
+// certificate and transport misconfiguration, trust-policy rejections,
+// local disk conditions, the expired auth blip window of #1706) keep their
+// zero-retry classification unconditionally.
+const maxHealthyRunFailures = 256
+
+var consecutiveCopyFailures atomic.Uint64
+
+// isRunDegraded reports whether the run has failed so many consecutive copy
+// attempts that no verdict-shaped error can be trusted as terminal.
+func isRunDegraded() bool {
+	return consecutiveCopyFailures.Load() >= maxHealthyRunFailures
 }
 
 // isLocalDiskError reports whether err is a deterministic local filesystem

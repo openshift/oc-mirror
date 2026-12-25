@@ -393,6 +393,13 @@ func TestDeterminePlatformSelection(t *testing.T) {
 func TestIsErrorRetryable(t *testing.T) {
 	tooManyRequests := docker.UnexpectedHTTPStatusError{StatusCode: http.StatusTooManyRequests}
 
+	// The rejected-login case in this table asserts #1677's fail-fast
+	// behavior, which now applies once the auth blip window has elapsed;
+	// while the window is open the same error is retryable, as
+	// TestAuthBlipWindow covers (#1706).
+	firstAuthRejection.Store(time.Now().Add(-(authBlipWindow() + time.Second)).UnixNano())
+	consecutiveCopyFailures.Store(0)
+
 	tests := []struct {
 		name      string
 		err       error
@@ -546,7 +553,9 @@ func TestIsErrorRetryable(t *testing.T) {
 		},
 		{
 			// #1677: the token endpoint rejected the credentials themselves.
-			// Re-sending the same credentials cannot change the answer.
+			// Re-sending the same credentials cannot change the answer once
+			// the auth blip window (#1706) has elapsed, which the preamble
+			// of this test arranges.
 			name: "invalid registry credentials are not retryable",
 			err: fmt.Errorf("trying to reuse blob: %w", docker.ErrUnauthorizedForCredentials{
 				Err: errcode.Error{Code: errcode.ErrorCodeUnauthorized, Message: "Username not found"},
@@ -991,6 +1000,115 @@ func TestIsErrorRetryable(t *testing.T) {
 			assert.Equal(t, tt.retryable, IsErrorRetryable(tt.err))
 		})
 	}
+}
+
+// TestAuthBlipWindow covers #1706: an isolated mid-run token-endpoint
+// rejection is retried within the blip window, while genuinely unusable
+// credentials still fail fast once the window elapses without a successful
+// copy to reset it (#1677).
+func TestAuthBlipWindow(t *testing.T) {
+	t.Cleanup(func() { firstAuthRejection.Store(0) })
+	authErr := fmt.Errorf("trying to reuse blob: %w", docker.ErrUnauthorizedForCredentials{
+		Err: errcode.Error{Code: errcode.ErrorCodeUnauthorized, Message: "Username not found"},
+	})
+	elapsed := time.Now().Add(-(authBlipWindow() + time.Second)).UnixNano()
+
+	t.Run("fresh rejection opens the window and is retried", func(t *testing.T) {
+		firstAuthRejection.Store(0)
+		assert.True(t, IsErrorRetryable(authErr))
+	})
+
+	t.Run("rejection inside the window is retried", func(t *testing.T) {
+		firstAuthRejection.Store(time.Now().Add(-authBlipWindow() / 2).UnixNano())
+		assert.True(t, IsErrorRetryable(authErr))
+	})
+
+	t.Run("window elapsed fails fast", func(t *testing.T) {
+		firstAuthRejection.Store(elapsed)
+		assert.False(t, IsErrorRetryable(authErr))
+	})
+
+	t.Run("a successful copy resets the window", func(t *testing.T) {
+		firstAuthRejection.Store(elapsed)
+		noteCopyOutcome(nil)
+		assert.True(t, IsErrorRetryable(authErr))
+	})
+
+	t.Run("a failed copy does not reset the window", func(t *testing.T) {
+		firstAuthRejection.Store(elapsed)
+		noteCopyOutcome(errors.New("copy failed"))
+		assert.False(t, IsErrorRetryable(authErr))
+	})
+
+	t.Run("an explicit --retry-times sizes the window", func(t *testing.T) {
+		t.Cleanup(func() { authBlipWindowNanos.Store(0) })
+		// three retries span 2^3-1 seconds, plus the jitter headroom.
+		configureAuthBlipWindow(3)
+		assert.Equal(t, 7*time.Second*11/10, authBlipWindow())
+		firstAuthRejection.Store(time.Now().Add(-8 * time.Second).UnixNano())
+		assert.False(t, IsErrorRetryable(authErr))
+		firstAuthRejection.Store(time.Now().Add(-5 * time.Second).UnixNano())
+		assert.True(t, IsErrorRetryable(authErr))
+		// absurd budgets clamp instead of overflowing.
+		configureAuthBlipWindow(64)
+		assert.Equal(t, maxAuthBlipWindow, authBlipWindow())
+	})
+
+	t.Run("retryOptionsFrom sizes the window only for explicit budgets", func(t *testing.T) {
+		t.Cleanup(func() { authBlipWindowNanos.Store(0) })
+		retryOptionsFrom(&CopyOptions{RetryOpts: &retry.Options{MaxRetry: 12}})
+		assert.Equal(t, defaultAuthBlipWindow, authBlipWindow())
+		retryOptionsFrom(&CopyOptions{RetryOpts: &retry.Options{MaxRetry: 12}, RetryTimesExplicit: true})
+		// the full exponential chain of 12 retries: 2^12-1 seconds plus
+		// jitter headroom.
+		assert.Equal(t, 4095*time.Second*11/10, authBlipWindow())
+	})
+}
+
+// TestDegradedRunRescue covers #1707: during a degraded run (many
+// consecutive failed copy attempts, nothing succeeding), verdict-derived
+// permanent classifications become retryable, while errors that waiting
+// cannot fix stay permanent.
+func TestDegradedRunRescue(t *testing.T) {
+	t.Cleanup(func() { consecutiveCopyFailures.Store(0) })
+	rawForbidden := docker.UnexpectedHTTPStatusError{StatusCode: http.StatusForbidden}
+	manifestUnknown := fmt.Errorf("reading manifest: %w",
+		errcode.Error{Code: errcodev2.ErrorCodeManifestUnknown, Message: "manifest unknown"})
+
+	t.Run("healthy run keeps verdict permanents fail-fast", func(t *testing.T) {
+		consecutiveCopyFailures.Store(0)
+		assert.False(t, IsErrorRetryable(rawForbidden))
+		assert.False(t, IsErrorRetryable(manifestUnknown))
+	})
+
+	t.Run("degraded run retries verdict permanents", func(t *testing.T) {
+		consecutiveCopyFailures.Store(maxHealthyRunFailures)
+		assert.True(t, IsErrorRetryable(rawForbidden))
+		assert.True(t, IsErrorRetryable(manifestUnknown))
+	})
+
+	t.Run("errors waiting cannot fix stay permanent while degraded", func(t *testing.T) {
+		consecutiveCopyFailures.Store(maxHealthyRunFailures)
+		assert.False(t, IsErrorRetryable(fmt.Errorf("pinging container registry: %w",
+			&tls.CertificateVerificationError{Err: x509.UnknownAuthorityError{}})))
+		assert.False(t, IsErrorRetryable(fmt.Errorf("writing blob to file: %w",
+			&fs.PathError{Op: "write", Path: "/workspace/layer.tar", Err: syscall.ENOSPC})))
+		assert.False(t, IsErrorRetryable(fmt.Errorf("wrapped: %w", context.Canceled)))
+	})
+
+	t.Run("a success clears the degradation", func(t *testing.T) {
+		consecutiveCopyFailures.Store(maxHealthyRunFailures)
+		noteCopyOutcome(nil)
+		assert.False(t, IsErrorRetryable(rawForbidden))
+	})
+
+	t.Run("failures accumulate into degradation", func(t *testing.T) {
+		consecutiveCopyFailures.Store(0)
+		for range maxHealthyRunFailures {
+			noteCopyOutcome(errors.New("copy failed"))
+		}
+		assert.True(t, IsErrorRetryable(rawForbidden))
+	})
 }
 
 func TestRetryOptionsFrom(t *testing.T) {
