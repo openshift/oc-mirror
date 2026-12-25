@@ -191,6 +191,8 @@ func NewMirrorCmd(log clog.PluggableLoggerInterface) *cobra.Command {
 		SrcImage:            srcOpts,
 		DestImage:           destOpts,
 		RetryOpts:           retryOpts,
+		RetryTimesExplicit:  flagRetryOpts.Changed("retry-times"),
+		Log:                 log,
 		Dev:                 false,
 		ParallelLayerImages: maxParallelLayerDownloads,
 	}
