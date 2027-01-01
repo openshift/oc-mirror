@@ -271,3 +271,5 @@ replace github.com/distribution/distribution/v3 => github.com/aguidirh/distribut
 replace github.com/mholt/archiver/v3 => github.com/aguidirh/archiver/v3 v3.5.0-ocmirror1
 
 replace golang.org/x/net => github.com/openshift-sustaining/net v0.35.0-sec.4
+
+replace github.com/klauspost/compress => github.com/openshift-sustaining/compress v1.18.0-sec.1
