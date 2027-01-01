@@ -291,3 +291,5 @@ replace github.com/openshift/library-go => github.com/aguidirh/library-go v0.0.0
 replace github.com/distribution/distribution/v3 => github.com/aguidirh/distribution/v3 v3.0.0-beta.1.ocmirror1
 
 replace golang.org/x/net => github.com/openshift-sustaining/net v0.35.0-sec.4
+
+replace github.com/klauspost/compress => github.com/openshift-sustaining/compress v1.18.0-sec.1
