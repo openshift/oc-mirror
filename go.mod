@@ -262,3 +262,5 @@ replace github.com/google/go-containerregistry => github.com/google/go-container
 // replace github.com/vbatts/tar-split =>	github.com/vbatts/tar-split v0.11.2
 
 replace golang.org/x/net => github.com/openshift-sustaining/net v0.35.0-sec.4
+
+replace github.com/klauspost/compress => github.com/openshift-sustaining/compress v1.17.6-sec.1
