@@ -234,3 +234,5 @@ require (
 )
 
 replace github.com/apcera/gssapi => github.com/openshift/gssapi v0.0.0-20161010215902-5fb4217df13b
+
+replace github.com/klauspost/compress => github.com/openshift-sustaining/compress v1.17.6-sec.1
